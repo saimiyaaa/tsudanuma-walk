@@ -1,0 +1,869 @@
+<!doctype html>
+<!--
+津田沼を歩く / 手順2。音のエンジンは変更せず、このページから位置を渡す。
+曲がり方:
+・Router.adjのokの道を使う（歩道swも含む）。道の両端が音の材料点から30m以内なら範囲内。
+・最初の約10mで進行方向を決め、開始点で最も近い向きの道を選ぶ。
+・速さは有効なGPS速度を優先。なければ平面化→中央値→平滑化した位置の
+  直近5秒の変位から求める（2.5m未満は停止、5秒分がそろうまでも停止）。
+  動いていると判定した速さだけを道のりに積算し、1m対1mで進む。
+・方向は直近12mから求める。出発時の津田沼の向きをrefとし、d=angle(いまの向き−ref)。
+  |d|が45度以上で、直近6mの方向履歴の角度幅が15度未満なら、曲がり1回を列に入れrefを更新。
+  6m前は角度補間し、6m分がなければ未確定。列は2つまで、あふれた古い1回も記録に残す。
+・3本以上の交差点では来た道以外の通れる出口を使う。rel=angle(出口の向き−入ってきた向き)。
+  先頭と同じ側の30〜150度の出口があれば、先頭の角度（±150度で頭打ち）に近い道へ入り消化（turn）。
+  入れなければ|rel|が45度未満の最もまっすぐな道へ進む（列ありcarried／列なしstraight）。
+  まっすぐがないときはforced。先頭の側、列がなければ|d|が15度以上の側を優先し、
+  その側で最もまっすぐな出口を選ぶ。希望側がなければ全出口で最もまっすぐな道へ進む。
+  先頭と同じ側へ入れば消化。列なしでdの側へ入ればpresatisfiedとして先に済んだ側を覚える。
+  次の同じ側のeventは列に入れず記録。反対側のeventなら通常どおり入れ、どちらでも覚えを消す。
+  eventができないまま津田沼で20m進んだ場合もpresatisfiedを消す。
+・2本の点はカーブとして通過。行き止まり・範囲外では来た道で引き返し、列は保持（dead-end）。
+・15m前の津田沼の向きとの差が150度以上になれば途中でも引き返す（uturn）。列とpresatisfiedを空にし、
+  向きが落ち着くまでeventを作らず、落ち着いた向きをrefにする。150度以上が続く間は再反転しない。
+・TW.events()は曲がりの一覧。あふれたイベントのresultをdropped-oldに更新し、消化済みはqueuedのまま残す。
+  TW.turns()のqueueBefore/queueAfter、TW.state()と記録のshibuya.queueはsideとangle（度）。
+  dとevents.angleも度。rel・headingなど既存の方向はラジアン。途中のuturnはjunction=nullで記録。
+・精度不良は不採用。低速は停止、速度上限3m/s。未着時の予測は10秒まで。
+  GPS復帰時に予測距離を二重加算しない。初動・復帰の追いつきも3m/sまで。
+・記録は毎秒、IndexedDBへの控えは5秒ごと。停止・保存・録音後・非表示時は即保存。
+  外部送信なし。保存操作でJSONを共有シート/ダウンロードへ。
+・試し歩きはGPS速度も渡す。noise>0なら速度に±0.1m/s（下限0）のぶれ。
+  ?sim=1&gpsspeed=0では速度なしにして、位置からの判定を試せる。
+-->
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'none'; img-src 'self' data:; media-src 'self' blob: data:; object-src 'none'">
+<link rel="icon" href="data:,"><title>津田沼で、渋谷を歩く</title>
+<style>
+:root{color-scheme:light;font-family:"Hiragino Sans",system-ui,sans-serif;color:#252e30;background:#f4f6f3;font-size:16px}
+*{box-sizing:border-box}body{margin:0}main{max-width:680px;margin:auto;padding:24px 18px calc(28px + env(safe-area-inset-bottom))}
+h1{font-size:1.65rem;line-height:1.5;margin:8px 0 18px}h2{font-size:1.2rem}p{line-height:1.75;margin:12px 0}
+button,select,input{font:inherit;min-width:0;max-width:100%;min-height:50px;border:1px solid #acb9b8;border-radius:10px;padding:12px;background:#fff;color:inherit}
+button{cursor:pointer;touch-action:manipulation}button:disabled{opacity:.5;cursor:default}button.primary{background:#175b59;color:white;border-color:#175b59}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #b16c20;outline-offset:3px}
+select{width:100%}label{display:grid;gap:8px;line-height:1.5}.row{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:14px 0}
+.panel{padding:16px;border:1px solid #cbd5cf;background:white;border-radius:14px;margin:16px 0}.quiet{color:#526563}
+#street{font-size:1.35rem;font-weight:600}#map{display:block;width:100%;aspect-ratio:1/1;background:#edf1ec;border-radius:12px}
+#materials{display:grid;gap:10px;padding:0;list-style:none}#materials li{padding-bottom:10px;border-bottom:1px solid #dce4de}
+#memo{width:100%;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;touch-action:none}
+#memo[aria-pressed="true"]{background:#9d3b28;color:#fff}#simControls button{width:100%}
+#error,#storageStatus{overflow-wrap:anywhere}#error{color:#993c29}#recovery{border:2px solid #b16c20} [hidden]{display:none!important}
+@media(max-width:360px){main{padding-left:12px;padding-right:12px}.row{gap:8px}button{padding:10px 6px}}
+</style></head><body><main>
+<p class="quiet">津田沼で、渋谷を聴く</p><h1>歩くと、渋谷でも進む。</h1>
+<p>曲がると、渋谷でも次の交差点で曲がります。止まっているあいだも音は続きます。</p>
+<p class="quiet">ヘッドホンで、小さな音量から。画面が消えると音や位置が止まることがあります。歩くあいだは、このページを開いておいてください。</p>
+<section id="recovery" class="panel" hidden aria-labelledby="recoveryTitle">
+<h2 id="recoveryTitle">保存していない前の記録があります</h2><p id="recoveryInfo"></p>
+<div class="row"><button id="recoverSave" class="primary">前の記録を保存する</button><button id="recoverDiscard">前の記録を捨てる</button></div>
+</section>
+<div class="row">
+<label>音の種類<select id="sound"></select></label>
+<label>渋谷の出発点<select id="place"></select></label>
+</div>
+<div class="row">
+<label>音の時刻<select id="hourMode"><option value="now">いまの時刻</option><option value="fixed">時刻を決める</option></select></label>
+<label>指定する時刻<input id="hour" type="time" value="19:00" disabled></label>
+</div>
+<div class="row"><button id="start" class="primary" disabled>始める</button><button id="stop" disabled>止める</button></div>
+<p id="runStatus" role="status" aria-live="polite">記録の控えを確認しています…</p>
+<p id="intro" aria-live="polite"></p>
+<div class="panel">
+<p id="street">いま渋谷では —</p>
+<canvas id="map" width="600" height="600" aria-label="北が上の渋谷の地図。現在位置と、ここまで歩いた線"></canvas>
+<p id="position" class="quiet"></p>
+<ul id="materials"><li id="sky">空 —</li><li id="crowd">人 —</li><li id="shops">店 —</li></ul>
+</div>
+<p id="gps" role="status">GPSは「始める」で使います。</p>
+<p id="compass" class="quiet">方位磁石が使えないときは、自動で見回します。</p>
+<p id="wake" class="quiet">画面を消さないでください。</p>
+<section id="simControls" class="panel" hidden aria-labelledby="simTitle">
+<h2 id="simTitle">位置を試す</h2><p>↑ 進む（1.25m/秒）／ ← → 90°曲がる ／ ↓ 止まる ／ U 引き返す。ボタンでも同じ操作ができます。</p>
+<div class="row"><button data-sim="F">進む</button><button data-sim="S">止まる</button><button data-sim="L">左へ曲がる</button><button data-sim="R">右へ曲がる</button></div>
+<button data-sim="U">引き返す</button><p id="simInfo"></p>
+</section>
+<button id="memo" disabled aria-pressed="false">押しているあいだ、ひとことメモ</button>
+<p id="memoStatus" role="status">声はこの端末に記録します。指を離すとマイクを閉じます。</p>
+<button id="save" disabled>記録を保存</button>
+<p id="recordStatus">記録は「始める」から自動で残ります。</p>
+<p id="storageStatus" role="status"></p><p id="error" role="alert"></p>
+<p class="quiet" style="font-size:14px">
+地図データ © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a><br>
+建物: 国土交通省 Project PLATEAU<br>
+<a href="http://webservice.recruit.co.jp/" target="_blank" rel="noopener">Powered by ホットペッパーグルメ Webサービス</a><br>
+店の位置と営業時間、人の流れは公開データからの見積もりです。
+</p>
+<script src="data/level.js"></script><script src="data/sound.js"></script>
+<script src="sound_engine.js"></script><script src="sound_scale.js"></script><script src="sound_marks.js"></script><script src="sound_engine_v3.js"></script>
+<script>
+'use strict';
+const VERSION='tsudanuma-walk-2.0.4';
+const C=Object.freeze({
+  MAX_ACCURACY_M:30,MIN_SPEED_MPS:.4,MAX_SPEED_MPS:3,STALE_SECONDS:10,
+  INITIAL_HEADING_M:10,HEADING_WINDOW_M:12,UTURN_WINDOW_M:15,UTURN_DEGREES:150,DATA_MARGIN_M:30,
+  TURN_EVENT_DEGREES:45,SETTLE_M:6,SETTLE_DEGREES:15,TURN_MIN_DEGREES:30,TURN_MAX_DEGREES:150,
+  STRAIGHT_DEGREES:45,FORCED_HINT_DEGREES:15,PRESATISFIED_M:20,QUEUE_MAX:2,
+  MEDIAN_SAMPLES:3,SMOOTH_SECONDS:2,SPEED_WINDOW_SECONDS:5,SPEED_WINDOW_MIN_DISTANCE_M:2.5,HEADING_MIN_VECTOR_M:1,
+  SIM_SPEED_MPS:1.25,SIM_SPEED_NOISE_MPS:.1,SIM_ACCURACY_M:5,SIM_LATITUDE:35.69,SIM_LONGITUDE:140.02,
+  GPS_INTERVAL_MS:1000,AUDIO_INTERVAL_MS:50,RECORD_INTERVAL_MS:1000,DRAFT_INTERVAL_MS:5000,UI_INTERVAL_MS:200,
+  MAX_FRAME_SECONDS:.25,COMPASS_STALE_SECONDS:15,INTRO_SECONDS:30,AUDIO_LOOK_SECONDS:.08,SEED:23,EARTH_RADIUS_M:6378137,
+  TRACE_STEP_M:.5,MAP_MIN_SPAN_M:300,MAP_PADDING_M:60,EPSILON:1e-7
+});
+// 手順2bではこの表に、津田沼データを使う音を追加する。今回は渋谷の2種類だけ。
+const SOUNDS=Object.freeze({
+  now:{name:'今の感じ',pattern:'fut',marks:'mix'},
+  onkai:{name:'夢の渋谷（音階）',pattern:'onkai',marks:'scale'}
+});
+const $=id=>document.getElementById(id),qs=new URLSearchParams(location.search),SIM=qs.get('sim')==='1';
+const SIM_GPS_SPEED=SIM&&qs.get('gpsspeed')!=='0';
+const noiseValue=Number(qs.get('noise')||0),NOISE=SIM&&Number.isFinite(noiseValue)?Math.max(0,Math.min(30,noiseValue)):0;
+const RAD=Math.PI/180,TAU=2*Math.PI,angle=a=>Math.atan2(Math.sin(a),Math.cos(a)),bearing=(dx,dy)=>Math.atan2(dx,dy);
+const clamp=(x,a,b)=>Math.max(a,Math.min(b,x)),mono=()=>performance.now()/1000,openedAt=mono();
+const iso=()=>new Date().toISOString(),copy=x=>JSON.parse(JSON.stringify(x));
+const median=values=>values.slice().sort((a,b)=>a-b)[Math.floor(values.length/2)];
+const rng=seed=>()=>{seed=seed+0x6D2B79F5|0;let n=Math.imul(seed^seed>>>15,1|seed);n=n+Math.imul(n^n>>>7,61|n)^n;return ((n^n>>>14)>>>0)/4294967296;};
+const {City,Router}=ShibuyaSound,city=new City(SOUND,LEVEL),router=new Router(LEVEL),streetKeys=ShibuyaSoundV3.keysFor(city);
+router.adj=router.adj.map(edges=>edges.filter(e=>LEVEL.ok[e]));
+const supportedNodes=Array.from({length:router.NN},(_,node)=>{
+  const x=LEVEL.nodes[node*2],y=LEVEL.nodes[node*2+1],i=city.nearestPoint(x,y);
+  return i>=0&&Math.hypot(x-city.px[i],y-city.py[i])<=C.DATA_MARGIN_M;
+});
+const supportedEdges=Array.from(LEVEL.a,(a,e)=>!!LEVEL.ok[e]&&supportedNodes[a]&&supportedNodes[LEVEL.b[e]]&&LEVEL.L[e]>C.EPSILON);
+router.okNode=Uint8Array.from(router.adj,edges=>edges.some(e=>supportedEdges[e]&&!LEVEL.c[e])?1:0);
+
+class ShibuyaCursor{
+  constructor(node,onIntersection,onPhysicalEvent){
+    this.node=node;this.edge=-1;this.from=node;this.to=null;this.offset=0;this.length=0;
+    this.x=LEVEL.nodes[2*node];this.y=LEVEL.nodes[2*node+1];this.heading=0;
+    this.started=false;this.distance=0;this.ref=null;this.physicalHeading=null;
+    this.physicalHeadings=[];this.uturnActive=false;this.physicalDistance=null;
+    this.queue=[];this.events=[];this.presatisfied=null;this.waitingForRef=false;this.onPhysicalEvent=onPhysicalEvent;
+    this.turns=[];this.onIntersection=onIntersection;this.trace=[[this.x,this.y]];this.lastAction='出発の向きを待っています';
+  }
+  candidates(node){
+    return router.adj[node].map(edge=>{
+      const to=LEVEL.a[edge]===node?LEVEL.b[edge]:LEVEL.a[edge];
+      const dx=LEVEL.nodes[2*to]-LEVEL.nodes[2*node],dy=LEVEL.nodes[2*to+1]-LEVEL.nodes[2*node+1];
+      return {edge,to,heading:bearing(dx,dy),length:Math.hypot(dx,dy),allowed:supportedEdges[edge]&&Math.hypot(dx,dy)>C.EPSILON};
+    });
+  }
+  closest(list,heading){
+    return list.slice().sort((a,b)=>Math.abs(angle(a.heading-heading))-Math.abs(angle(b.heading-heading))||a.edge-b.edge)[0];
+  }
+  enter(node,choice){
+    this.edge=choice.edge;this.from=node;this.to=choice.to;this.length=choice.length;this.offset=0;this.heading=choice.heading;this.node=null;
+  }
+  turnDelta(){return this.ref===null||this.physicalHeading===null?0:angle(this.physicalHeading-this.ref);}
+  queueSnapshot(){return this.queue.map(event=>({side:event.side,angle:event.angle/RAD}));}
+  eventSnapshot(){return this.events.map(event=>({...event,angle:event.angle/RAD}));}
+  settled(){
+    const history=this.physicalHeadings,cutoff=this.physicalDistance-C.SETTLE_M;
+    if(!history.length||history[0].distance>cutoff)return false;
+    let i=0;
+    while(i+1<history.length&&history[i+1].distance<=cutoff)i++;
+    const a=history[i],b=history[i+1];if(!b)return false;
+    const u=clamp((cutoff-a.distance)/(b.distance-a.distance),0,1);
+    const start=angle(a.heading+angle(b.heading-a.heading)*u);
+    let min=0,max=0;
+    for(let j=i+1;j<history.length;j++){
+      const delta=angle(history[j].heading-start);min=Math.min(min,delta);max=Math.max(max,delta);
+    }
+    return max-min<C.SETTLE_DEGREES*RAD;
+  }
+  recordTurn(kind,node,incoming,chosen,candidates,queueBefore,delta){
+    const event={time:iso(),junction:node,x:this.x,y:this.y,kind,rel:angle(chosen.heading-incoming),d:delta/RAD,
+      incomingHeading:incoming,chosenEdge:chosen.edge,chosenHeading:chosen.heading,
+      queueBefore,queueAfter:this.queueSnapshot(),
+      candidates:candidates.map(c=>({edge:c.edge,heading:c.heading,rel:angle(c.heading-incoming),to:c.to,allowed:c.allowed})),
+      reason:kind==='uturn'?'physical-uturn':kind==='dead-end'?'dead-end-or-boundary':'junction'};
+    this.turns.push(event);this.onIntersection(event);
+  }
+  observeHeading(heading,ready,physicalDistance){
+    if(!ready||!Number.isFinite(heading)||!Number.isFinite(physicalDistance))return;
+    // 距離基準が戻った場合、先に済んだ曲がりの残り距離は保持する。
+    if(this.presatisfied&&this.physicalDistance!==null&&physicalDistance<this.physicalDistance){
+      this.presatisfied.distance+=physicalDistance-this.physicalDistance;
+    }
+    this.physicalDistance=physicalDistance;this.physicalHeading=heading;
+    if(this.presatisfied&&physicalDistance-this.presatisfied.distance>=C.PRESATISFIED_M)this.presatisfied=null;
+    const last=this.physicalHeadings[this.physicalHeadings.length-1];
+    // 停止・再開で道のりの基準が戻った場合は、古い距離軸の履歴を混ぜない。
+    if(last&&physicalDistance<last.distance){this.physicalHeadings=[];this.uturnActive=false;}
+    const previous=this.physicalHeadings[this.physicalHeadings.length-1];
+    if(previous&&physicalDistance===previous.distance)previous.heading=heading;
+    else this.physicalHeadings.push({distance:physicalDistance,heading});
+    const cutoff=physicalDistance-C.UTURN_WINDOW_M;
+    while(this.physicalHeadings.length>2&&this.physicalHeadings[1].distance<=cutoff)this.physicalHeadings.shift();
+    const a=this.physicalHeadings[0],b=this.physicalHeadings[1];
+    let reversing=false;
+    if(b&&a.distance<=cutoff){
+      const u=clamp((cutoff-a.distance)/(b.distance-a.distance),0,1);
+      const pastHeading=angle(a.heading+angle(b.heading-a.heading)*u);
+      reversing=Math.abs(angle(heading-pastHeading))>=C.UTURN_DEGREES*RAD;
+    }
+    if(!this.started){
+      const choice=this.closest(this.candidates(this.from).filter(c=>c.allowed),heading);
+      if(!choice)throw new Error('この出発点には音の範囲内の道がありません。別の場所を選んでください。');
+      this.enter(this.from,choice);this.started=true;this.ref=heading;this.lastAction='歩いています';return;
+    }
+    if(reversing&&!this.uturnActive){
+      const incoming=this.heading,queueBefore=this.queueSnapshot(),delta=this.turnDelta();
+      [this.from,this.to]=[this.to,this.from];this.offset=this.length-this.offset;this.heading=angle(this.heading+Math.PI);
+      this.queue=[];this.presatisfied=null;this.ref=null;this.waitingForRef=true;
+      this.lastAction='その場で引き返しました';this.tracePoint(true);
+      const choices=[{edge:this.edge,heading:incoming,to:this.from,allowed:true},
+        {edge:this.edge,heading:this.heading,to:this.to,allowed:true}];
+      this.recordTurn('uturn',null,incoming,choices[1],choices,queueBefore,delta);
+      this.uturnActive=reversing;return;
+    }
+    this.uturnActive=reversing;
+    if(this.waitingForRef){
+      if(this.settled()){this.ref=heading;this.waitingForRef=false;}
+      return;
+    }
+    const delta=this.turnDelta();
+    if(Math.abs(delta)>=C.TURN_EVENT_DEGREES*RAD&&this.settled()){
+      const event={time:iso(),side:Math.sign(delta),angle:delta,distance:physicalDistance,result:'queued'};
+      if(this.presatisfied){
+        if(this.presatisfied.side===event.side)event.result='presatisfied';
+        this.presatisfied=null;
+      }
+      this.events.push(event);
+      if(event.result==='queued'){
+        this.queue.push(event);
+        if(this.queue.length>C.QUEUE_MAX){
+          const dropped=this.queue.shift();dropped.result='dropped-old';dropped.droppedAt=event.time;
+        }
+      }
+      this.ref=heading;this.onPhysicalEvent();
+    }
+  }
+  tracePoint(force=false){
+    const last=this.trace[this.trace.length-1];
+    if(force||Math.hypot(last[0]-this.x,last[1]-this.y)>=C.TRACE_STEP_M)this.trace.push([this.x,this.y]);
+  }
+  leaveNode(node){
+    const incoming=this.heading,delta=this.turnDelta(),queueBefore=this.queueSnapshot(),head=this.queue[0];
+    const candidates=this.candidates(node).map(c=>({...c,rel:angle(c.heading-incoming)}));
+    const exits=candidates.filter(c=>c.allowed&&c.edge!==this.edge);
+    const junction=router.adj[node].length>=3;
+    let chosen,kind=null;
+    if(!exits.length){
+      chosen=candidates.find(c=>c.allowed&&c.edge===this.edge);kind='dead-end';
+    }else if(!junction){
+      chosen=this.closest(exits,incoming);
+    }else{
+      if(head){
+        const turnExits=exits.filter(c=>Math.sign(c.rel)===head.side&&
+          Math.abs(c.rel)>=C.TURN_MIN_DEGREES*RAD&&Math.abs(c.rel)<=C.TURN_MAX_DEGREES*RAD);
+        if(turnExits.length){
+          const target=angle(incoming+clamp(head.angle,-C.TURN_MAX_DEGREES*RAD,C.TURN_MAX_DEGREES*RAD));
+          chosen=this.closest(turnExits,target);kind='turn';this.queue.shift();
+        }
+      }
+      if(!chosen){
+        const straightExits=exits.filter(c=>Math.abs(c.rel)<C.STRAIGHT_DEGREES*RAD);
+        if(straightExits.length){chosen=this.closest(straightExits,incoming);kind=head?'carried':'straight';}
+        else{
+          const side=head?head.side:Math.abs(delta)>=C.FORCED_HINT_DEGREES*RAD?Math.sign(delta):0;
+          const sideExits=exits.filter(c=>Math.sign(c.rel)===side);
+          chosen=this.closest(sideExits.length?sideExits:exits,incoming);kind='forced';
+          if(side&&Math.sign(chosen.rel)===side){
+            if(head)this.queue.shift();
+            else this.presatisfied={side,distance:this.physicalDistance};
+          }
+        }
+      }
+    }
+    if(!chosen){this.lastAction='音の範囲の端で止まっています';return false;}
+    // カーブはそのまま通過。行き止まりでも列は消さない。
+    if(junction||kind==='dead-end')this.recordTurn(kind,node,incoming,chosen,candidates,queueBefore,delta);
+    this.lastAction=kind==='dead-end'?'行き止まり・音の範囲の端で引き返しました':junction?'交差点を通りました':'道のカーブを進んでいます';
+    this.enter(node,chosen);return true;
+  }
+  advance(meters){
+    if(!this.started||meters<=0)return 0;
+    let remaining=meters,moved=0;
+    while(remaining>C.EPSILON){
+      const step=Math.min(remaining,Math.max(0,this.length-this.offset));
+      this.offset+=step;remaining-=step;moved+=step;this.distance+=step;
+      const u=this.offset/this.length;
+      this.x=LEVEL.nodes[2*this.from]+u*(LEVEL.nodes[2*this.to]-LEVEL.nodes[2*this.from]);
+      this.y=LEVEL.nodes[2*this.from+1]+u*(LEVEL.nodes[2*this.to+1]-LEVEL.nodes[2*this.from+1]);this.tracePoint();
+      if(this.length-this.offset<=C.EPSILON){
+        this.tracePoint(true);if(!this.leaveNode(this.to))break;
+      }else break;
+    }
+    return moved;
+  }
+  state(){
+    return {x:this.x,y:this.y,edge:this.edge,from:this.from,to:this.to,heading:this.heading,distance:this.distance,
+      queue:this.queueSnapshot(),d:this.turnDelta()/RAD,started:this.started,street:streetName(this),lastAction:this.lastAction};
+  }
+}
+
+class PositionFlow{
+  constructor(){
+    this.origin=null;this.raw=null;this.good=null;this.xy=null;this.smooth=null;this.recent=[];this.velocities=[];this.headingTrail=[];
+    this.odometer=0;this.speed=0;this.speedSource=null;this.heading=null;this.headingReady=false;this.lastArrival=null;this.lastTimestamp=null;
+    this.reason='位置を待っています';this.accepted=false;this.resetNext=true;
+  }
+  rebase(distance,keepHeading){
+    this.odometer=distance;this.speed=0;this.speedSource=null;this.resetNext=true;this.recent=[];this.velocities=[];this.headingTrail=[];
+    this.lastArrival=null;this.lastTimestamp=null;
+    if(!keepHeading){this.heading=null;this.headingReady=false;}
+  }
+  receive(fix,now,renderedDistance){
+    this.raw=fix;this.accepted=false;
+    if(!Number.isFinite(fix.latitude)||!Number.isFinite(fix.longitude)||!Number.isFinite(fix.accuracy)||fix.accuracy<0||fix.accuracy>C.MAX_ACCURACY_M){
+      this.reason='精度が悪いため、この位置は使いません';return false;
+    }
+    if(!Number.isFinite(fix.timestamp)||fix.timestamp<=0||Date.now()-fix.timestamp>C.STALE_SECONDS*1000){
+      this.reason='古い位置のため、次の位置を待っています';return false;
+    }
+    if(this.lastTimestamp!==null&&fix.timestamp<=this.lastTimestamp){this.reason='新しい位置を待っています';return false;}
+    if(!this.origin)this.origin={latitude:fix.latitude,longitude:fix.longitude};
+    const x=(fix.longitude-this.origin.longitude)*RAD*C.EARTH_RADIUS_M*Math.cos(this.origin.latitude*RAD);
+    const y=(fix.latitude-this.origin.latitude)*RAD*C.EARTH_RADIUS_M;this.xy={x,y};
+    const gap=this.lastArrival===null?0:now-this.lastArrival;
+    const dt=this.lastTimestamp===null?0:(fix.timestamp-this.lastTimestamp)/1000;
+    const gpsSpeed=Number.isFinite(fix.speed)&&fix.speed>=0?fix.speed:null;
+    this.speedSource=gpsSpeed===null?'position':'gps';
+    const gpsMovingSpeed=gpsSpeed!==null&&gpsSpeed>=C.MIN_SPEED_MPS?Math.min(C.MAX_SPEED_MPS,gpsSpeed):0;
+    const sampleTime=fix.timestamp/1000;
+    if(this.resetNext||gap>C.STALE_SECONDS||dt>C.STALE_SECONDS){
+      if(!this.resetNext)this.odometer=Math.max(this.odometer,renderedDistance);
+      this.smooth={x,y};this.recent=[{x,y}];this.velocities=[{x,y,time:sampleTime}];
+      this.headingTrail=[{x,y,s:this.odometer}];this.speed=gpsMovingSpeed;this.resetNext=false;
+    }else{
+      this.recent.push({x,y});if(this.recent.length>C.MEDIAN_SAMPLES)this.recent.shift();
+      const mx=median(this.recent.map(p=>p.x)),my=median(this.recent.map(p=>p.y)),alpha=1-Math.exp(-dt/C.SMOOTH_SECONDS);
+      const next={x:this.smooth.x+alpha*(mx-this.smooth.x),y:this.smooth.y+alpha*(my-this.smooth.y)};
+      this.velocities.push({...next,time:sampleTime});
+      const windowStart=sampleTime-C.SPEED_WINDOW_SECONDS;
+      while(this.velocities.length>2&&this.velocities[1].time<=windowStart)this.velocities.shift();
+      let positionSpeed=0;
+      const first=this.velocities[0],second=this.velocities[1];
+      // 5秒前をまたぐ2点で補間する。短い窓からの外挿や、ぶれの往復の積算はしない。
+      if(second&&first.time<=windowStart){
+        const u=clamp((windowStart-first.time)/(second.time-first.time),0,1);
+        const startX=first.x+(second.x-first.x)*u,startY=first.y+(second.y-first.y)*u;
+        const displacement=Math.hypot(next.x-startX,next.y-startY);
+        if(displacement>=C.SPEED_WINDOW_MIN_DISTANCE_M)positionSpeed=displacement/C.SPEED_WINDOW_SECONDS;
+      }
+      this.speed=gpsSpeed!==null?gpsMovingSpeed:positionSpeed<C.MIN_SPEED_MPS?0:Math.min(C.MAX_SPEED_MPS,positionSpeed);
+      this.smooth=next;
+      if(this.speed>0){
+        this.odometer+=this.speed*dt;this.headingTrail.push({...next,s:this.odometer});
+        const cutoff=this.odometer-C.HEADING_WINDOW_M;
+        while(this.headingTrail.length>2&&this.headingTrail[1].s<=cutoff)this.headingTrail.shift();
+        const a=this.headingTrail[0],b=this.headingTrail[1];
+        const u=b&&a.s<cutoff?clamp((cutoff-a.s)/(b.s-a.s||1),0,1):0;
+        const hx=a.x+(b?b.x-a.x:0)*u,hy=a.y+(b?b.y-a.y:0)*u,vector=Math.hypot(next.x-hx,next.y-hy);
+        if(this.odometer>=C.INITIAL_HEADING_M&&vector>=C.HEADING_MIN_VECTOR_M){
+          this.heading=bearing(next.x-hx,next.y-hy);this.headingReady=true;
+        }
+      }else if(this.odometer===0){
+        // 出発前の静止中のぶれを、最初の進行方向に持ち越さない。
+        this.headingTrail=[{...next,s:0}];
+      }
+    }
+    this.good=fix;this.lastArrival=now;this.lastTimestamp=fix.timestamp;this.accepted=true;this.reason='位置を受け取っています';return true;
+  }
+  effectiveSpeed(now){return this.lastArrival===null||now-this.lastArrival>=C.STALE_SECONDS?0:this.speed;}
+  projectedDistance(now){return this.odometer+this.speed*(this.lastArrival===null?0:clamp(now-this.lastArrival,0,C.STALE_SECONDS));}
+  state(now){
+    return {origin:this.origin,position:this.good,latestFix:this.raw,accepted:this.accepted,reason:this.reason,
+      flat:this.xy,smoothed:this.smooth,speed:this.effectiveSpeed(now),speedSource:this.speedSource,heading:this.heading,headingReady:this.headingReady,
+      observedDistance:this.odometer,secondsSinceFix:this.lastArrival===null?null:now-this.lastArrival};
+  }
+}
+
+class Simulator{
+  constructor(){this.x=0;this.y=0;this.heading=0;this.speed=0;this.last=mono();this.queue=null;this.segment=null;this.finish=null;this.R=rng(C.SEED^0x53494d);this.speedR=rng(C.SEED^0x535045);}
+  cancel(reason){if(this.finish)this.finish({completed:false,reason});this.finish=null;this.queue=null;this.segment=null;this.speed=0;}
+  command(cmd){
+    this.update(mono());const speed=this.speed;this.cancel('手動操作に切り替えました');
+    this.speed=cmd==='F'?C.SIM_SPEED_MPS:cmd==='S'?0:speed;
+    if(cmd==='L')this.heading=angle(this.heading-Math.PI/2);
+    if(cmd==='R')this.heading=angle(this.heading+Math.PI/2);
+    if(cmd==='U')this.heading=angle(this.heading+Math.PI);
+  }
+  run(script){
+    if(typeof script!=='string'||!script.trim())return Promise.reject(new Error('歩く順番を文字列で指定してください'));
+    const tokens=script.trim().toUpperCase().split(/\s+/);
+    const validToken=token=>/^[RLU]$/.test(token)||(/^([FS])\d+(?:\.\d+)?$/.test(token)&&Number.isFinite(Number(token.slice(1))));
+    if(!tokens.every(validToken))return Promise.reject(new Error('F60 R F40 L F30 U F20 S5 の形で指定してください'));
+    this.update(mono());this.cancel('新しい順番に切り替えました');this.queue=tokens;this.last=mono();
+    return new Promise(resolve=>{this.finish=resolve;this.next();});
+  }
+  next(){
+    while(this.queue?.length){
+      const token=this.queue.shift(),cmd=token[0];
+      if(cmd==='R')this.heading=angle(this.heading+Math.PI/2);
+      else if(cmd==='L')this.heading=angle(this.heading-Math.PI/2);
+      else if(cmd==='U')this.heading=angle(this.heading+Math.PI);
+      else{
+        const amount=Number(token.slice(1));
+        if(!Number.isFinite(amount))throw new Error('距離・秒数が大きすぎます');
+        const seconds=cmd==='F'?amount/C.SIM_SPEED_MPS:amount;
+        if(seconds>0){this.speed=cmd==='F'?C.SIM_SPEED_MPS:0;this.segment={remaining:seconds};return;}
+      }
+    }
+    this.speed=0;this.segment=null;this.queue=null;
+    if(this.finish)this.finish({completed:true});this.finish=null;
+  }
+  update(now){
+    let dt=Math.max(0,now-this.last);this.last=now;
+    while(dt>0){
+      const step=this.segment?Math.min(dt,this.segment.remaining):dt;
+      this.x+=Math.sin(this.heading)*this.speed*step;this.y+=Math.cos(this.heading)*this.speed*step;dt-=step;
+      if(this.segment){this.segment.remaining-=step;if(this.segment.remaining<=C.EPSILON)this.next();}
+      else break;
+    }
+  }
+  fix(){
+    this.update(mono());const x=this.x+(this.R()*2-1)*NOISE,y=this.y+(this.R()*2-1)*NOISE;
+    // 速度用の乱数を分け、位置のぶれの並びを変えない。
+    const speed=SIM_GPS_SPEED?Math.max(0,this.speed+(NOISE>0?(this.speedR()*2-1)*C.SIM_SPEED_NOISE_MPS:0)):null;
+    return {latitude:C.SIM_LATITUDE+y/C.EARTH_RADIUS_M/RAD,
+      longitude:C.SIM_LONGITUDE+x/(C.EARTH_RADIUS_M*Math.cos(C.SIM_LATITUDE*RAD))/RAD,
+      accuracy:C.SIM_ACCURACY_M,speed,timestamp:Date.now(),simulated:true};
+  }
+}
+let running=false,busy=false,ready=false,ctx=null,engine=null,current=null,cursor=null,session=null;
+let revision=0,savedRevision=0,pendingRecovery=null,db=null,persistTail=Promise.resolve();
+let geoWatch=null,simTimer=null,wakeLock=null,wakePending=false,compassListening=false,absoluteCompassSeen=false,phone=null;
+let introAnchor=null,lastFrame=mono(),lastUI=0,lastSampleTurn=0;
+let memoHeld=false,memoOperation=null,memoRecorder=null,memoStream=null,memoEndedAt=null,memoReject=null;
+const motion=new PositionFlow(),simulator=new Simulator();
+let sound=Object.hasOwn(SOUNDS,qs.get('sound'))?qs.get('sound'):'now';
+
+function showError(error){$('error').textContent=error?.message||String(error);}
+function streetName(position){
+  const direct=position.edge>=0?LEVEL.names[LEVEL.nm[position.edge]]:'';
+  return direct||streetKeys.resolve(position.x,position.y,position.edge).name||'名前のない道';
+}
+function chosenHour(){
+  if($('hourMode').value==='now'){const now=new Date();return now.getHours()+now.getMinutes()/60+now.getSeconds()/3600;}
+  const parts=$('hour').value.split(':').map(Number);
+  return parts.length===2&&parts.every(Number.isFinite)?parts[0]+parts[1]/60:19;
+}
+function compassHeading(now=mono()){return phone&&now-phone.received<C.COMPASS_STALE_SECONDS?phone.heading:null;}
+function earPosition(now=mono()){
+  const ear={x:cursor.x,y:cursor.y,heading:cursor.heading,edge:cursor.edge,moving:running&&cursor.started&&motion.effectiveSpeed(now)>0};
+  const compass=compassHeading(now);
+  if(compass!==null&&motion.heading!==null)ear.gaze=angle(cursor.heading+angle(compass-motion.heading));
+  return ear;
+}
+function dirty(){if(session)revision++;}
+function onIntersection(event){if(session){session.turns.push(event);dirty();}}
+function setPlace(){
+  if(session)return;
+  const place=LEVEL.places[Number($('place').value)],node=router.nearestNode(place.x,place.y);
+  if(node<0)throw new Error('出発できる道が見つかりません');
+  cursor=new ShibuyaCursor(node,onIntersection,dirty);preview();
+}
+function preview(){
+  if(!cursor)return;
+  current=city.at(cursor.x,cursor.y,chosenHour(),cursor.heading,cursor.edge);renderUI();
+}
+function updateControls(){
+  const blocked=!ready||!!pendingRecovery||busy;
+  $('start').disabled=blocked||running;$('stop').disabled=blocked||!running;
+  $('sound').disabled=blocked;$('place').disabled=blocked||!!session;
+  $('save').disabled=blocked||!session;$('memo').disabled=blocked||!running;
+  $('recoverSave').disabled=busy;$('recoverDiscard').disabled=busy;
+  document.querySelectorAll('[data-sim]').forEach(button=>button.disabled=blocked||!running);
+  $('start').textContent=session?'続きを歩く':'始める';
+}
+
+function openDatabase(){
+  return new Promise((resolve,reject)=>{
+    if(!window.indexedDB){reject(new Error('IndexedDBが使えません'));return;}
+    const request=indexedDB.open('tsudanuma-walk-v1',1);
+    request.onupgradeneeded=()=>{if(!request.result.objectStoreNames.contains('drafts'))request.result.createObjectStore('drafts');};
+    request.onsuccess=()=>{const database=request.result;database.onversionchange=()=>database.close();resolve(database);};
+    request.onerror=()=>reject(request.error||new Error('記録の控えを開けません'));
+    request.onblocked=()=>{$('storageStatus').textContent='ほかのタブのこのページを閉じて、記録の控えを開き直してください。';};
+  });
+}
+function readDraft(){
+  return new Promise((resolve,reject)=>{
+    const request=db.transaction('drafts','readonly').objectStore('drafts').get('active');
+    request.onsuccess=()=>resolve(request.result||null);request.onerror=()=>reject(request.error);
+  });
+}
+function writeDraft(value,discard=false){
+  return new Promise((resolve,reject)=>{
+    const tx=db.transaction('drafts','readwrite'),store=tx.objectStore('drafts');
+    if(discard)store.delete('active');else store.put(value,'active');
+    tx.oncomplete=()=>resolve();tx.onerror=()=>reject(tx.error||new Error('控えの保存に失敗しました'));tx.onabort=()=>reject(tx.error||new Error('控えの保存が中断されました'));
+  });
+}
+function sessionSnapshot(){
+  if(!session)return null;
+  return {meta:copy(session.meta),samples:session.samples.slice(),turns:session.turns.slice(),events:cursor.eventSnapshot(),
+    pauses:session.pauses.slice(),notes:session.notes.map(note=>({...note})),path:cursor.trace.map(p=>p.slice())};
+}
+function persist(){
+  if(!session||!db)return Promise.resolve(false);
+  const value={session:sessionSnapshot(),revision,savedRevision};
+  persistTail=persistTail.catch(()=>{}).then(()=>writeDraft(value)).then(()=>{
+    $('storageStatus').textContent='この端末に記録の控えを残しています。';return true;
+  }).catch(error=>{$('storageStatus').textContent='控えを残せません。ページを閉じる前に「記録を保存」を使ってください。'+(error?.message||'');return false;});
+  return persistTail;
+}
+function newSession(){
+  const place=LEVEL.places[Number($('place').value)],startedAt=iso();
+  session={meta:{version:VERSION,startedAt,startPlace:{name:place.name,x:place.x,y:place.y,node:cursor.from},
+    constants:{...C,noiseMeters:NOISE,simGpsSpeed:SIM_GPS_SPEED},sounds:copy(SOUNDS),soundChanges:[{time:startedAt,sound}],
+    hourChanges:[{time:startedAt,mode:$('hourMode').value,value:$('hour').value}],origin:null,
+    simulated:SIM,coordinateSystem:'GPSは最初の有効位置が原点、x=東・y=北(m)。渋谷は渋谷駅が原点。向きは北から右回りのラジアン。queue.angle・d・events.angleは度。'},
+    samples:[],turns:[],pauses:[],notes:[],path:[]};
+  revision=1;savedRevision=0;lastSampleTurn=0;
+}
+function materialSnapshot(){
+  if(!current)return null;
+  return {svf:current.svf,people:current.N,nearPeople:current.Nnear,shops:current.nShops,width:current.D,
+    environment:current.env,closed:current.closed,levels:current.levels?{...current.levels}:null};
+}
+function recordSample(){
+  if(!session||!running)return;
+  const now=mono(),ear=earPosition(now),turns=session.turns.slice(lastSampleTurn);lastSampleTurn=session.turns.length;
+  session.samples.push({time:iso(),elapsedSeconds:(Date.now()-Date.parse(session.meta.startedAt))/1000,
+    tsudanuma:copy(motion.state(now)),phoneHeading:compassHeading(now),gaze:ear.gaze??null,
+    shibuya:cursor.state(),junctionTurns:turns,materials:materialSnapshot(),sound,hour:chosenHour()});
+  dirty();
+}
+
+function acceptFix(fix){
+  if(!running)return;
+  const now=mono();
+  if(motion.receive(fix,now,cursor.distance)){
+    if(session&&!session.meta.origin){session.meta.origin={...motion.origin};dirty();}
+    cursor.observeHeading(motion.heading,motion.headingReady,motion.odometer);
+  }
+}
+function startLocation(){
+  if(SIM){
+    simulator.last=mono();acceptFix(simulator.fix());
+    simTimer=setInterval(()=>{try{acceptFix(simulator.fix());}catch(error){showError(error);}},C.GPS_INTERVAL_MS);
+  }else if(navigator.geolocation){
+    geoWatch=navigator.geolocation.watchPosition(position=>{
+      const c=position.coords;
+      try{acceptFix({latitude:c.latitude,longitude:c.longitude,accuracy:c.accuracy,speed:c.speed,timestamp:position.timestamp,simulated:false});}catch(error){showError(error);}
+    },error=>{
+      motion.reason=error.code===1?'位置の許可がありません。ブラウザの設定を確認してください。':'位置を受け取れません。最大10秒で進むのを止めます。';
+      motion.accepted=false;
+    },{enableHighAccuracy:true,maximumAge:0,timeout:C.STALE_SECONDS*1000});
+  }else{motion.reason='このブラウザは位置情報に対応していません';}
+}
+function stopLocation(){
+  if(geoWatch!==null){navigator.geolocation.clearWatch(geoWatch);geoWatch=null;}
+  if(simTimer!==null){clearInterval(simTimer);simTimer=null;}
+  simulator.update(mono());simulator.cancel('歩くのを止めました');
+}
+function orientation(event){
+  let degrees=null;
+  if(Number.isFinite(event.webkitCompassHeading)&&event.webkitCompassHeading>=0)degrees=event.webkitCompassHeading;
+  else if(Number.isFinite(event.alpha)){
+    const absolute=event.type==='deviceorientationabsolute'||event.absolute===true;
+    if(absolute)absoluteCompassSeen=true;
+    else if(absoluteCompassSeen)return;
+    degrees=360-event.alpha;
+  }
+  if(degrees===null)return;
+  const screenAngle=Number.isFinite(screen.orientation?.angle)?screen.orientation.angle:Number(window.orientation)||0;
+  phone={heading:angle((degrees+screenAngle)*RAD),received:mono()};
+}
+async function requestCompass(){
+  try{
+    if(typeof DeviceOrientationEvent==='undefined')return;
+    if(typeof DeviceOrientationEvent.requestPermission==='function'){
+      const answer=await DeviceOrientationEvent.requestPermission();if(answer!=='granted')return;
+    }
+    if(!compassListening){window.addEventListener('deviceorientation',orientation);window.addEventListener('deviceorientationabsolute',orientation);compassListening=true;}
+  }catch{phone=null;}
+}
+async function requestWake(){
+  if(!running||document.hidden||wakeLock||wakePending)return;
+  if(!navigator.wakeLock){$('wake').textContent='画面を消さないでください（自動で画面を保つ機能は使えません）。';return;}
+  wakePending=true;
+  try{
+    const lock=await navigator.wakeLock.request('screen');
+    if(!running||document.hidden){await lock.release();return;}
+    wakeLock=lock;$('wake').textContent='画面が消えないようにしています。';
+    lock.addEventListener('release',()=>{if(wakeLock===lock){wakeLock=null;$('wake').textContent='画面を消さないでください。';}});
+  }catch{$('wake').textContent='画面を消さないでください（自動で画面を保てませんでした）。';}
+  finally{wakePending=false;}
+}
+async function releaseWake(){
+  const lock=wakeLock;wakeLock=null;
+  if(lock){try{await lock.release();}catch{}}
+  $('wake').textContent='画面を消さないでください。';
+}
+function alignClock(){
+  if(!engine||!ctx)return;
+  const offset=mono()-openedAt-ctx.currentTime;engine.clock=offset;
+  for(const layer of engine.markLayers)layer.clock=offset;
+}
+function createEngine(){
+  if(engine){engine.dispose();engine=null;}
+  const mode=SOUNDS[sound];
+  if(introAnchor===null)introAnchor=ctx.currentTime;
+  engine=new ShibuyaSoundV3.Engine(ctx,city,{pattern:mode.pattern,marks:mode.marks,seed:C.SEED,
+    clock:mono()-openedAt-ctx.currentTime,intro:false,onIntro:event=>{$('intro').textContent=event.text;}});
+  if(ctx.currentTime-introAnchor<C.INTRO_SECONDS)engine.startIntro(introAnchor);
+}
+async function startWalk(){
+  if(!ready||pendingRecovery||busy||running)return;
+  busy=true;$('error').textContent='';updateControls();
+  try{
+    // AudioContext作成・resumeとiPhoneの方位許可は、クリック中に呼ぶ（awaitより前）。
+    const Audio=window.AudioContext||window.webkitAudioContext;if(!Audio)throw new Error('このブラウザでは音を再生できません');
+    if(!ctx)ctx=new Audio({latencyHint:'playback'});
+    const resume=ctx.resume(),compass=requestCompass();
+    await Promise.all([resume,compass]);
+    if(!engine)createEngine();
+    if(!session)newSession();
+    motion.rebase(cursor.distance,cursor.started);alignClock();running=true;lastFrame=mono();
+    startLocation();await requestWake();recordSample();await persist();
+  }catch(error){running=false;stopLocation();await releaseWake();if(ctx?.state==='running')await ctx.suspend().catch(()=>{});showError(error);}
+  finally{busy=false;updateControls();renderUI();}
+}
+async function pauseWalk(reason='button'){
+  if(!running){await endMemo();return;}
+  recordSample();running=false;stopLocation();
+  session.pauses.push({time:iso(),reason});dirty();
+  motion.rebase(cursor.distance,cursor.started);
+  try{await endMemo();if(ctx&&ctx.state!=='closed')await ctx.suspend();}
+  finally{await releaseWake();await persist();renderUI();}
+}
+async function stopWalk(){
+  if(busy)return;busy=true;updateControls();
+  try{await pauseWalk();}catch(error){showError(error);}finally{busy=false;updateControls();}
+}
+function changeSound(){
+  const next=$('sound').value;if(next===sound)return;
+  sound=next;
+  if(session){session.meta.soundChanges.push({time:iso(),sound});dirty();void persist();}
+  try{
+    if(engine){engine.dispose();engine=null;}
+    if(running){createEngine();frame();}
+    else preview();
+  }catch(error){showError(error);void stopWalk();}
+}
+function frame(){
+  const now=mono(),dt=clamp(now-lastFrame,0,C.MAX_FRAME_SECONDS);lastFrame=now;
+  if(!running)return;
+  if(SIM)simulator.update(now);
+  const speed=motion.effectiveSpeed(now);
+  if(cursor.started&&speed>0){
+    const meters=Math.min(Math.max(0,motion.projectedDistance(now)-cursor.distance),C.MAX_SPEED_MPS*dt);
+    cursor.advance(meters);
+  }
+  if(engine&&ctx?.state==='running'){alignClock();current=engine.tick(ctx.currentTime,earPosition(now),chosenHour(),C.AUDIO_LOOK_SECONDS);}
+  else current=city.at(cursor.x,cursor.y,chosenHour(),cursor.heading,cursor.edge);
+  if(now-lastUI>=C.UI_INTERVAL_MS/1000){lastUI=now;renderUI();}
+}
+
+async function captureMemo(){
+  if(!navigator.mediaDevices?.getUserMedia||typeof MediaRecorder==='undefined')throw new Error('このブラウザでは声のメモを録音できません');
+  const target=session,stream=await navigator.mediaDevices.getUserMedia({audio:true});memoStream=stream;
+  try{
+    if(!memoHeld||!running||session!==target){$('memoStatus').textContent='録音せずにマイクを閉じました。';return;}
+    const types=['audio/mp4','audio/webm;codecs=opus','audio/webm','audio/ogg;codecs=opus'];
+    const mime=types.find(type=>MediaRecorder.isTypeSupported?.(type));
+    const recorder=new MediaRecorder(stream,mime?{mimeType:mime}:{}),chunks=[];memoRecorder=recorder;
+    const began=Date.now();memoEndedAt=null;$('memoStatus').textContent='録音中です。指を離すと終わります。';
+    await new Promise((resolve,reject)=>{
+      memoReject=reject;
+      recorder.ondataavailable=event=>{if(event.data.size)chunks.push(event.data);};
+      recorder.onstop=resolve;recorder.onerror=event=>reject(event.error||new Error('録音に失敗しました'));recorder.start();
+    });
+    const ended=memoEndedAt??Date.now(),blob=new Blob(chunks,{type:recorder.mimeType||chunks[0]?.type||'audio/mp4'});
+    if(blob.size){
+      target.notes.push({id:'voice-'+began,startedAt:new Date(began).toISOString(),endedAt:new Date(ended).toISOString(),
+        durationSeconds:Math.max(0,(ended-began)/1000),mimeType:blob.type,byteLength:blob.size,blob});
+      dirty();await persist();$('memoStatus').textContent='声のメモを残しました（'+Math.max(0,(ended-began)/1000).toFixed(1)+'秒）。';
+    }
+  }finally{
+    stream.getTracks().forEach(track=>track.stop());
+    if(memoStream===stream)memoStream=null;memoRecorder=null;memoReject=null;
+  }
+}
+function beginMemo(){
+  if(!running||busy||memoOperation||memoHeld)return;
+  memoHeld=true;$('memo').setAttribute('aria-pressed','true');$('memoStatus').textContent='マイクを開いています…';
+  memoOperation=captureMemo().catch(error=>{$('memoStatus').textContent=error?.message||'録音できませんでした';}).finally(()=>{
+    memoHeld=false;memoOperation=null;$('memo').setAttribute('aria-pressed','false');updateControls();
+    if(running&&ctx?.state!=='running')void ctx?.resume().catch(()=>{$('runStatus').textContent='音が止まっています。「止める」「続きを歩く」で再開してください。';});
+  });
+}
+function endMemo(){
+  memoHeld=false;$('memo').setAttribute('aria-pressed','false');
+  try{if(memoRecorder&&memoRecorder.state!=='inactive'){memoEndedAt=Date.now();memoRecorder.stop();}}
+  catch(error){if(memoReject)memoReject(error);}
+  finally{
+    // データ確定を待つ前にマイクを閉じる。許可待ちの場合はcaptureMemoの直後に閉じる。
+    if(memoStream)memoStream.getTracks().forEach(track=>track.stop());
+  }
+  return memoOperation||Promise.resolve();
+}
+function base64(blob){
+  return new Promise((resolve,reject)=>{
+    const reader=new FileReader();reader.onload=()=>resolve(String(reader.result).split(',')[1]);reader.onerror=()=>reject(reader.error);reader.readAsDataURL(blob);
+  });
+}
+async function exportFile(data){
+  const notes=[];
+  for(const note of data.notes){
+    const {blob,...details}=note;notes.push({...details,base64:blob?await base64(blob):note.base64||''});
+  }
+  const record={...data,notes},date=new Date(data.meta.startedAt),pad=n=>String(n).padStart(2,'0');
+  const name='tsudanuma_walk_'+date.getFullYear()+pad(date.getMonth()+1)+pad(date.getDate())+'_'+pad(date.getHours())+pad(date.getMinutes())+'.json';
+  return new File([JSON.stringify(record)],name,{type:'application/json'});
+}
+async function offerFile(data){
+  const file=await exportFile(data);
+  let canShare=false;
+  try{canShare=!!navigator.share&&!!navigator.canShare?.({files:[file]});}catch{}
+  if(canShare){
+    try{await navigator.share({files:[file],title:'津田沼を歩いた記録'});return true;}
+    catch(error){if(error.name==='AbortError')return false;}
+  }
+  const url=URL.createObjectURL(file),a=document.createElement('a');a.href=url;a.download=file.name;document.body.append(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),60000);return true;
+}
+async function saveCurrent(){
+  if(!session||busy)return;busy=true;updateControls();
+  try{
+    await pauseWalk('save');const snapshot=sessionSnapshot();
+    if(await offerFile(snapshot)){savedRevision=revision;await persist();$('recordStatus').textContent='記録の保存先を開きました。声のメモもJSONに入っています。';}
+    else $('recordStatus').textContent='保存を取り消しました。記録の控えは残っています。';
+  }catch(error){showError(error);}finally{busy=false;updateControls();}
+}
+async function recoverSave(){
+  if(!pendingRecovery||busy)return;busy=true;updateControls();
+  try{
+    if(await offerFile(pendingRecovery.session)){
+      await writeDraft({...pendingRecovery,savedRevision:pendingRecovery.revision});
+      pendingRecovery=null;$('recovery').hidden=true;$('runStatus').textContent='前の記録の保存先を開きました。新しく始められます。';
+    }
+  }catch(error){showError(error);}finally{busy=false;updateControls();}
+}
+async function recoverDiscard(){
+  if(!pendingRecovery||busy)return;busy=true;updateControls();
+  try{await writeDraft(null,true);pendingRecovery=null;$('recovery').hidden=true;$('runStatus').textContent='前の記録の控えを捨てました。';}
+  catch(error){showError(error);}finally{busy=false;updateControls();}
+}
+
+function drawMap(){
+  if(!cursor)return;
+  const canvas=$('map'),width=Math.max(1,canvas.clientWidth),height=width,dpr=Math.min(2,window.devicePixelRatio||1);
+  if(canvas.width!==Math.round(width*dpr)||canvas.height!==Math.round(height*dpr)){canvas.width=Math.round(width*dpr);canvas.height=Math.round(height*dpr);}
+  const g=canvas.getContext('2d');g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,width,height);
+  let minX=cursor.x,maxX=cursor.x,minY=cursor.y,maxY=cursor.y;
+  for(const [x,y] of cursor.trace){minX=Math.min(minX,x);maxX=Math.max(maxX,x);minY=Math.min(minY,y);maxY=Math.max(maxY,y);}
+  const span=Math.max(C.MAP_MIN_SPAN_M,maxX-minX+C.MAP_PADDING_M*2,maxY-minY+C.MAP_PADDING_M*2);
+  const cx=(minX+maxX)/2,cy=(minY+maxY)/2,scale=width/span,xy=(x,y)=>[width/2+(x-cx)*scale,height/2-(y-cy)*scale];
+  g.strokeStyle='#c9d3ce';g.lineWidth=1;g.beginPath();
+  for(let e=0;e<LEVEL.a.length;e++){
+    if(!LEVEL.ok[e])continue;
+    const a=LEVEL.a[e],b=LEVEL.b[e];g.moveTo(...xy(LEVEL.nodes[2*a],LEVEL.nodes[2*a+1]));g.lineTo(...xy(LEVEL.nodes[2*b],LEVEL.nodes[2*b+1]));
+  }g.stroke();
+  g.strokeStyle='#175b59';g.lineWidth=3;g.beginPath();
+  cursor.trace.forEach(([x,y],i)=>i?g.lineTo(...xy(x,y)):g.moveTo(...xy(x,y)));g.lineTo(...xy(cursor.x,cursor.y));g.stroke();
+  const [x,y]=xy(cursor.x,cursor.y);g.fillStyle='#b7472f';g.beginPath();g.arc(x,y,6,0,TAU);g.fill();
+  g.strokeStyle='#b7472f';g.lineWidth=3;g.beginPath();g.moveTo(x,y);g.lineTo(x+Math.sin(cursor.heading)*20,y-Math.cos(cursor.heading)*20);g.stroke();
+  g.font='16px sans-serif';g.fillStyle='#364d49';g.fillText('北',14,24);
+}
+function renderUI(){
+  if(!cursor)return;
+  const now=mono(),state=motion.state(now),effective=running?state.speed:0;
+  $('street').textContent='いま渋谷では '+streetName(cursor)+'のあたり';
+  $('position').textContent='渋谷を '+cursor.distance.toFixed(1)+'m ／ '+cursor.lastAction;
+  if(current){
+    $('sky').textContent='空 — '+(current.closed?'屋根・地下の中':current.svf>=.65?'広く開いています':current.svf<.15?'狭く、覆われています':'建物のあいだから見えます');
+    $('crowd').textContent='人 — '+(current.Nnear>=80?'ざわめきが多い場所':current.Nnear>=25?'人の気配がある場所':'ざわめきが少ない場所');
+    $('shops').textContent='店 — 45m以内に、開いている店が'+current.nShops+'軒（推定）';
+  }
+  const accuracy=motion.raw?.accuracy;
+  $('gps').textContent=(SIM?'試し歩き':'GPS')+' — '+(Number.isFinite(accuracy)?'精度 '+accuracy.toFixed(0)+'m ／ ':'')+effective.toFixed(2)+'m/秒。'+
+    (state.secondsSinceFix!==null&&state.secondsSinceFix>=C.STALE_SECONDS?'位置が届かないため、渋谷では止まっています。':state.reason);
+  const heading=compassHeading(now);
+  $('compass').textContent=heading===null?'方位磁石は使っていません。視線は自動です。':motion.heading===null?'方位磁石を受け取りました。歩く向きが決まると、見回す向きが反映されます。':'スマホを向けた方を、渋谷でも見ています。';
+  if(running)$('runStatus').textContent=!cursor.started?'最初に約10m歩くと、渋谷で出発する向きが決まります。':ctx?.state!=='running'?'音が止まっています。「止める」「続きを歩く」で再開してください。':'歩いています。止まると、渋谷でも止まります。';
+  else if(pendingRecovery)$('runStatus').textContent='前の記録を保存するか捨てると、新しく始められます。';
+  else if(ready)$('runStatus').textContent=session?'止めています。位置と記録は続きから再開できます。':'「始める」で音・位置・記録を開始します。';
+  if(session)$('recordStatus').textContent=session.samples.length+'回の位置と、声のメモ'+session.notes.length+'件を記録。'+(revision>savedRevision?'まだファイルに保存していません。':'保存先を開いた記録です。');
+  if(SIM)$('simInfo').textContent='位置のぶれ ±'+NOISE+'m ／ '+(simulator.speed?'進んでいます':'止まっています');
+  drawMap();
+}
+
+for(const [id,mode] of Object.entries(SOUNDS)){const option=document.createElement('option');option.value=id;option.textContent=mode.name;$('sound').append(option);}
+$('sound').value=sound;
+LEVEL.places.forEach((place,i)=>{const option=document.createElement('option');option.value=String(i);option.textContent=place.name;$('place').append(option);});
+$('place').value=String(Math.max(0,LEVEL.places.findIndex(place=>place.name==='ハチ公像')));
+$('simControls').hidden=!SIM;setPlace();updateControls();
+$('start').onclick=startWalk;$('stop').onclick=stopWalk;$('save').onclick=saveCurrent;
+$('recoverSave').onclick=recoverSave;$('recoverDiscard').onclick=recoverDiscard;
+$('sound').onchange=changeSound;$('place').onchange=()=>{try{setPlace();}catch(error){showError(error);}};
+function changeHour(){
+  $('hour').disabled=$('hourMode').value!=='fixed';
+  if(session){session.meta.hourChanges.push({time:iso(),mode:$('hourMode').value,value:$('hour').value});dirty();void persist();}
+  if(!running)preview();
+}
+$('hourMode').onchange=changeHour;$('hour').onchange=changeHour;
+document.querySelectorAll('[data-sim]').forEach(button=>button.onclick=()=>{if(running&&SIM){simulator.command(button.dataset.sim);renderUI();}});
+window.addEventListener('keydown',event=>{
+  if(!SIM||!running||event.repeat||['INPUT','SELECT','TEXTAREA'].includes(event.target.tagName))return;
+  const cmd={ArrowUp:'F',ArrowLeft:'L',ArrowRight:'R',ArrowDown:'S',u:'U',U:'U'}[event.key];
+  if(cmd){event.preventDefault();simulator.command(cmd);renderUI();}
+});
+$('memo').addEventListener('pointerdown',event=>{
+  if(event.button!==0)return;event.preventDefault();if(!running||busy)return;
+  $('memo').setPointerCapture(event.pointerId);beginMemo();
+});
+for(const event of ['pointerup','pointercancel','lostpointercapture'])$('memo').addEventListener(event,()=>{void endMemo();});
+window.addEventListener('pointerup',()=>{if(memoHeld)void endMemo();});
+window.addEventListener('blur',()=>{if(memoHeld)void endMemo();});
+$('memo').addEventListener('contextmenu',event=>event.preventDefault());
+$('memo').addEventListener('keydown',event=>{if([' ','Enter'].includes(event.key)){event.preventDefault();if(!event.repeat)beginMemo();}});
+$('memo').addEventListener('keyup',event=>{if([' ','Enter'].includes(event.key)){event.preventDefault();void endMemo();}});
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden){void endMemo();void persist();void releaseWake();}
+  else if(running){void requestWake();if(ctx?.state!=='running')void ctx?.resume().catch(showError);}
+});
+window.addEventListener('pagehide',()=>{void endMemo();void persist();});
+window.addEventListener('resize',drawMap);
+window.addEventListener('error',event=>showError(event.error||event.message));
+window.addEventListener('unhandledrejection',event=>showError(event.reason));
+setInterval(()=>{try{frame();}catch(error){showError(error);void stopWalk();}},C.AUDIO_INTERVAL_MS);
+setInterval(recordSample,C.RECORD_INTERVAL_MS);
+setInterval(()=>{if(running)void persist();},C.DRAFT_INTERVAL_MS);
+window.TW={
+  state:()=>copy({running,sound,tsudanuma:motion.state(mono()),shibuya:cursor.state(),phoneHeading:compassHeading(),
+    gaze:earPosition().gaze??null,unsaved:revision>savedRevision,recoveryPending:!!pendingRecovery}),
+  sim:script=>!SIM?Promise.reject(new Error('?sim=1 で開いてください')):!running?Promise.reject(new Error('先に「始める」を押してください')):simulator.run(script),
+  record:()=>{
+    const data=session?sessionSnapshot():pendingRecovery?.session;if(!data)return null;
+    return copy({...data,notes:data.notes.map(note=>({id:note.id,startedAt:note.startedAt,endedAt:note.endedAt,
+      durationSeconds:note.durationSeconds,mimeType:note.mimeType,byteLength:note.blob?.size??note.byteLength??0}))});
+  },
+  turns:()=>copy(cursor.turns),
+  events:()=>copy(cursor.eventSnapshot())
+};
+(async()=>{
+  try{
+    db=await openDatabase();const draft=await readDraft();
+    if(draft?.session&&draft.revision>(draft.savedRevision??0)){
+      pendingRecovery=draft;$('recovery').hidden=false;
+      $('recoveryInfo').textContent=new Date(draft.session.meta.startedAt).toLocaleString('ja-JP')+'からの記録。位置'+draft.session.samples.length+'回・声のメモ'+draft.session.notes.length+'件。';
+    }
+  }catch(error){db=null;$('storageStatus').textContent='このブラウザでは記録の控えを残せません。閉じる前に「記録を保存」を使ってください。';}
+  finally{ready=true;updateControls();renderUI();}
+})();
+</script></main></body></html>
