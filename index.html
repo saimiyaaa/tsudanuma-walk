@@ -71,6 +71,8 @@ select{width:100%}label{display:grid;gap:8px;line-height:1.5}.row{display:grid;g
 <p id="intro" aria-live="polite"></p>
 <div class="panel">
 <p id="street">いま渋谷では —</p>
+<p id="soundPlace" class="quiet" hidden>音は津田沼のいまの場所から</p>
+<p id="soundStatus" role="status" aria-live="polite"></p>
 <canvas id="map" width="600" height="600" aria-label="北が上の渋谷の地図。現在位置と、ここまで歩いた線"></canvas>
 <p id="position" class="quiet"></p>
 <ul id="materials"><li id="sky">空 —</li><li id="crowd">人 —</li><li id="shops">店 —</li></ul>
@@ -91,6 +93,7 @@ select{width:100%}label{display:grid;gap:8px;line-height:1.5}.row{display:grid;g
 <p class="quiet" style="font-size:14px">
 地図データ © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a><br>
 建物: 国土交通省 Project PLATEAU<br>
+建物: 国土地理院ベクトルタイル（津田沼）<br>
 <a href="http://webservice.recruit.co.jp/" target="_blank" rel="noopener">Powered by ホットペッパーグルメ Webサービス</a><br>
 店の位置と営業時間、人の流れは公開データからの見積もりです。
 </p>
@@ -98,7 +101,7 @@ select{width:100%}label{display:grid;gap:8px;line-height:1.5}.row{display:grid;g
 <script src="sound_engine.js"></script><script src="sound_scale.js"></script><script src="sound_marks.js"></script><script src="sound_engine_v3.js"></script>
 <script>
 'use strict';
-const VERSION='tsudanuma-walk-2.0.4';
+const VERSION='tsudanuma-walk-2.1.0';
 const C=Object.freeze({
   MAX_ACCURACY_M:30,MIN_SPEED_MPS:.4,MAX_SPEED_MPS:3,STALE_SECONDS:10,
   INITIAL_HEADING_M:10,HEADING_WINDOW_M:12,UTURN_WINDOW_M:15,UTURN_DEGREES:150,DATA_MARGIN_M:30,
@@ -110,10 +113,11 @@ const C=Object.freeze({
   MAX_FRAME_SECONDS:.25,COMPASS_STALE_SECONDS:15,INTRO_SECONDS:30,AUDIO_LOOK_SECONDS:.08,SEED:23,EARTH_RADIUS_M:6378137,
   TRACE_STEP_M:.5,MAP_MIN_SPAN_M:300,MAP_PADDING_M:60,EPSILON:1e-7
 });
-// 手順2bではこの表に、津田沼データを使う音を追加する。今回は渋谷の2種類だけ。
+// 津田沼は初めて選ばれたときだけデータを読み込む。渋谷の2種類は従来のデータ・接続を使う。
 const SOUNDS=Object.freeze({
   now:{name:'今の感じ',pattern:'fut',marks:'mix'},
-  onkai:{name:'夢の渋谷（音階）',pattern:'onkai',marks:'scale'}
+  onkai:{name:'夢の渋谷（音階）',pattern:'onkai',marks:'scale'},
+  tsuda:{name:'津田沼の音（いまいる場所）',pattern:'fut',marks:null,city:'tsudanuma'}
 });
 const $=id=>document.getElementById(id),qs=new URLSearchParams(location.search),SIM=qs.get('sim')==='1';
 const SIM_GPS_SPEED=SIM&&qs.get('gpsspeed')!=='0';
@@ -440,6 +444,60 @@ let memoHeld=false,memoOperation=null,memoRecorder=null,memoStream=null,memoEnde
 const motion=new PositionFlow(),simulator=new Simulator();
 let sound=Object.hasOwn(SOUNDS,qs.get('sound'))?qs.get('sound'):'now';
 
+// 65のCENTERと同じ（lat, lon）。データにcenterがあればそちらを優先する。
+// 音の材料点の近さは、渋谷カーソルの音の範囲と同じ30m。道の選択だけは25m。
+const TSUDANUMA_CENTER=[35.69139,140.02019],TSUDA_M_LAT=110574,TSUDA_RADIUS_M=1000,TSUDA_EDGE_M=25,TSUDA_POINT_M=30;
+let tsudaCity=null,tsudaLevel=null,tsudaKeys=null,tsudaLoad=null,tsudaLoading=false;
+let tsudaOutput=null,tsudaFade=null,tsudaAudible=null;
+const soundCity=()=>SOUNDS[sound].city||'shibuya';
+function ensureTsudanuma(){
+  if(tsudaCity)return Promise.resolve();
+  if(tsudaLoad)return tsudaLoad;
+  tsudaLoading=true;$('soundStatus').textContent='津田沼のデータを読み込んでいます…';
+  // fetchを使わずscriptで読むので、同じファイル配置ならfile://でも使える。
+  const load=(src,key)=>window[key]?Promise.resolve():new Promise((resolve,reject)=>{
+    const script=document.createElement('script');script.src=src;script.onload=resolve;
+    script.onerror=()=>reject(new Error('津田沼のデータを読めません: '+src));document.head.append(script);
+  });
+  tsudaLoad=Promise.all([load('data/tsudanuma_level.js','LEVEL_TSUDANUMA'),load('data/tsudanuma_sound.js','SOUND_TSUDANUMA')]).then(()=>{
+    if(!window.LEVEL_TSUDANUMA||!window.SOUND_TSUDANUMA)throw new Error('津田沼のデータがありません');
+    tsudaLevel=window.LEVEL_TSUDANUMA;tsudaCity=new City(window.SOUND_TSUDANUMA,tsudaLevel,{safeOutside:true});
+    tsudaKeys=ShibuyaSoundV3.keysFor(tsudaCity);
+  }).catch(error=>{tsudaLoad=null;throw error;}).finally(()=>{tsudaLoading=false;});
+  return tsudaLoad;
+}
+function tsudaPosition(now=mono()){
+  const center=tsudaLevel?.center||TSUDANUMA_CENTER;
+  const lat0=Array.isArray(center)?center[0]:center.lat,lon0=Array.isArray(center)?center[1]:center.lon;
+  const fix=motion.good;
+  // 試し歩きのx,yはJR津田沼駅が原点。渋谷用の位置処理・乱数・記録は変えない。
+  const x=SIM?simulator.x:fix?(fix.longitude-lon0)*111320*Math.cos(lat0*RAD):null;
+  const y=SIM?simulator.y:fix?(fix.latitude-lat0)*TSUDA_M_LAT:null;
+  const ear={x,y,heading:motion.heading??0,edge:-1,moving:running&&cursor.started&&motion.effectiveSpeed(now)>0};
+  const compass=compassHeading(now);if(compass!==null)ear.gaze=compass;
+  if(!tsudaCity||x===null||y===null)return {...ear,outside:true};
+  let best=TSUDA_EDGE_M**2;
+  for(let e=0;e<tsudaLevel.a.length;e++)if(tsudaLevel.ok[e]){
+    const a=tsudaLevel.a[e],b=tsudaLevel.b[e],ax=tsudaLevel.nodes[2*a],ay=tsudaLevel.nodes[2*a+1];
+    const dx=tsudaLevel.nodes[2*b]-ax,dy=tsudaLevel.nodes[2*b+1]-ay;
+    const u=clamp(((x-ax)*dx+(y-ay)*dy)/(dx*dx+dy*dy||1),0,1),d=(x-ax-u*dx)**2+(y-ay-u*dy)**2;
+    if(d<=best){best=d;ear.edge=e;}
+  }
+  const i=tsudaCity.nearestPoint(x,y,ear.edge);
+  return {...ear,outside:Math.hypot(x,y)>TSUDA_RADIUS_M||i<0||Math.hypot(x-tsudaCity.px[i],y-tsudaCity.py[i])>TSUDA_POINT_M};
+}
+function tsudaStreet(ear){
+  if(ear.x===null||!tsudaLevel)return '位置を待っています';
+  return (ear.edge>=0?tsudaLevel.names[tsudaLevel.nm[ear.edge]]:'')||tsudaKeys.resolve(ear.x,ear.y,ear.edge).name;
+}
+function fadeTsuda(inside){
+  if(!tsudaOutput||tsudaAudible===inside)return;
+  const t=ctx.currentTime,old=tsudaFade;
+  const value=old?old.from+(old.to-old.from)*clamp((t-old.start)/2,0,1):0;
+  const gain=tsudaOutput.gain;gain.cancelScheduledValues(t);gain.setValueAtTime(value,t);gain.linearRampToValueAtTime(inside?1:0,t+2);
+  tsudaFade={from:value,to:inside?1:0,start:t};tsudaAudible=inside;
+}
+
 function showError(error){$('error').textContent=error?.message||String(error);}
 function streetName(position){
   const direct=position.edge>=0?LEVEL.names[LEVEL.nm[position.edge]]:'';
@@ -452,6 +510,7 @@ function chosenHour(){
 }
 function compassHeading(now=mono()){return phone&&now-phone.received<C.COMPASS_STALE_SECONDS?phone.heading:null;}
 function earPosition(now=mono()){
+  if(soundCity()==='tsudanuma')return tsudaPosition(now);
   const ear={x:cursor.x,y:cursor.y,heading:cursor.heading,edge:cursor.edge,moving:running&&cursor.started&&motion.effectiveSpeed(now)>0};
   const compass=compassHeading(now);
   if(compass!==null&&motion.heading!==null)ear.gaze=angle(cursor.heading+angle(compass-motion.heading));
@@ -467,7 +526,8 @@ function setPlace(){
 }
 function preview(){
   if(!cursor)return;
-  current=city.at(cursor.x,cursor.y,chosenHour(),cursor.heading,cursor.edge);renderUI();
+  if(soundCity()==='tsudanuma'){const ear=tsudaPosition();current=ear.outside?null:tsudaCity.at(ear.x,ear.y,chosenHour(),ear.heading,ear.edge);}
+  else current=city.at(cursor.x,cursor.y,chosenHour(),cursor.heading,cursor.edge);renderUI();
 }
 function updateControls(){
   const blocked=!ready||!!pendingRecovery||busy;
@@ -612,8 +672,15 @@ function alignClock(){
 function createEngine(){
   if(engine){engine.dispose();engine=null;}
   const mode=SOUNDS[sound];
+  if(tsudaOutput){tsudaOutput.disconnect();tsudaOutput=null;tsudaFade=null;tsudaAudible=null;}
+  let audioCity=city,extra={};
+  if(mode.city==='tsudanuma'){
+    if(!tsudaCity)throw new Error('津田沼のデータを読み込み中です');
+    audioCity=tsudaCity;tsudaOutput=ctx.createGain();tsudaOutput.gain.value=0;tsudaOutput.connect(ctx.destination);extra={out:tsudaOutput};
+    tsudaFade={from:0,to:0,start:ctx.currentTime};tsudaAudible=null;
+  }
   if(introAnchor===null)introAnchor=ctx.currentTime;
-  engine=new ShibuyaSoundV3.Engine(ctx,city,{pattern:mode.pattern,marks:mode.marks,seed:C.SEED,
+  engine=new ShibuyaSoundV3.Engine(ctx,audioCity,{...extra,pattern:mode.pattern,marks:mode.marks,seed:C.SEED,
     clock:mono()-openedAt-ctx.currentTime,intro:false,onIntro:event=>{$('intro').textContent=event.text;}});
   if(ctx.currentTime-introAnchor<C.INTRO_SECONDS)engine.startIntro(introAnchor);
 }
@@ -626,6 +693,7 @@ async function startWalk(){
     if(!ctx)ctx=new Audio({latencyHint:'playback'});
     const resume=ctx.resume(),compass=requestCompass();
     await Promise.all([resume,compass]);
+    if(soundCity()==='tsudanuma')await ensureTsudanuma();
     if(!engine)createEngine();
     if(!session)newSession();
     motion.rebase(cursor.distance,cursor.started);alignClock();running=true;lastFrame=mono();
@@ -647,6 +715,12 @@ async function stopWalk(){
 }
 function changeSound(){
   const next=$('sound').value;if(next===sound)return;
+  if(SOUNDS[next].city==='tsudanuma'&&!tsudaCity){
+    if(busy)return;busy=true;updateControls();
+    ensureTsudanuma().then(()=>{busy=false;updateControls();changeSound();}).catch(error=>{
+      busy=false;$('sound').value=sound;updateControls();showError(error);renderUI();
+    });return;
+  }
   sound=next;
   if(session){session.meta.soundChanges.push({time:iso(),sound});dirty();void persist();}
   try{
@@ -664,8 +738,17 @@ function frame(){
     const meters=Math.min(Math.max(0,motion.projectedDistance(now)-cursor.distance),C.MAX_SPEED_MPS*dt);
     cursor.advance(meters);
   }
-  if(engine&&ctx?.state==='running'){alignClock();current=engine.tick(ctx.currentTime,earPosition(now),chosenHour(),C.AUDIO_LOOK_SECONDS);}
-  else current=city.at(cursor.x,cursor.y,chosenHour(),cursor.heading,cursor.edge);
+  if(soundCity()==='tsudanuma'){
+    const ear=tsudaPosition(now);
+    if(engine&&ctx?.state==='running'){
+      fadeTsuda(!ear.outside);alignClock();
+      // 範囲外では最後の材料の連続音・残響を2秒で消す。範囲外の値をtickへ渡さない。
+      current=ear.outside?null:engine.tick(ctx.currentTime,ear,chosenHour(),C.AUDIO_LOOK_SECONDS);
+    }else current=ear.outside?null:tsudaCity.at(ear.x,ear.y,chosenHour(),ear.heading,ear.edge);
+  }else{
+    if(engine&&ctx?.state==='running'){alignClock();current=engine.tick(ctx.currentTime,earPosition(now),chosenHour(),C.AUDIO_LOOK_SECONDS);}
+    else current=city.at(cursor.x,cursor.y,chosenHour(),cursor.heading,cursor.edge);
+  }
   if(now-lastUI>=C.UI_INTERVAL_MS/1000){lastUI=now;renderUI();}
 }
 
@@ -783,7 +866,11 @@ function drawMap(){
 function renderUI(){
   if(!cursor)return;
   const now=mono(),state=motion.state(now),effective=running?state.speed:0;
-  $('street').textContent='いま渋谷では '+streetName(cursor)+'のあたり';
+  const tsuda=soundCity()==='tsudanuma',tsudaEar=tsuda?tsudaPosition(now):null;
+  $('soundPlace').hidden=!tsuda;
+  $('soundStatus').textContent=tsudaLoading?'津田沼のデータを読み込んでいます…':tsuda&&tsudaEar.outside?'津田沼の音はここまで（駅から1kmの中だけ）':'';
+  $('street').textContent=tsuda?'いま津田沼では '+tsudaStreet(tsudaEar)+'のあたり':'いま渋谷では '+streetName(cursor)+'のあたり';
+  if(tsuda&&!current){$('sky').textContent='空 —';$('crowd').textContent='人 —';$('shops').textContent='店 —';}
   $('position').textContent='渋谷を '+cursor.distance.toFixed(1)+'m ／ '+cursor.lastAction;
   if(current){
     $('sky').textContent='空 — '+(current.closed?'屋根・地下の中':current.svf>=.65?'広く開いています':current.svf<.15?'狭く、覆われています':'建物のあいだから見えます');
@@ -794,7 +881,7 @@ function renderUI(){
   $('gps').textContent=(SIM?'試し歩き':'GPS')+' — '+(Number.isFinite(accuracy)?'精度 '+accuracy.toFixed(0)+'m ／ ':'')+effective.toFixed(2)+'m/秒。'+
     (state.secondsSinceFix!==null&&state.secondsSinceFix>=C.STALE_SECONDS?'位置が届かないため、渋谷では止まっています。':state.reason);
   const heading=compassHeading(now);
-  $('compass').textContent=heading===null?'方位磁石は使っていません。視線は自動です。':motion.heading===null?'方位磁石を受け取りました。歩く向きが決まると、見回す向きが反映されます。':'スマホを向けた方を、渋谷でも見ています。';
+  $('compass').textContent=heading===null?'方位磁石は使っていません。視線は自動です。':motion.heading===null?'方位磁石を受け取りました。歩く向きが決まると、見回す向きが反映されます。':(tsuda?'スマホを向けた方を、津田沼で見ています。':'スマホを向けた方を、渋谷でも見ています。');
   if(running)$('runStatus').textContent=!cursor.started?'最初に約10m歩くと、渋谷で出発する向きが決まります。':ctx?.state!=='running'?'音が止まっています。「止める」「続きを歩く」で再開してください。':'歩いています。止まると、渋谷でも止まります。';
   else if(pendingRecovery)$('runStatus').textContent='前の記録を保存するか捨てると、新しく始められます。';
   else if(ready)$('runStatus').textContent=session?'止めています。位置と記録は続きから再開できます。':'「始める」で音・位置・記録を開始します。';
@@ -808,6 +895,7 @@ $('sound').value=sound;
 LEVEL.places.forEach((place,i)=>{const option=document.createElement('option');option.value=String(i);option.textContent=place.name;$('place').append(option);});
 $('place').value=String(Math.max(0,LEVEL.places.findIndex(place=>place.name==='ハチ公像')));
 $('simControls').hidden=!SIM;setPlace();updateControls();
+if(soundCity()==='tsudanuma')ensureTsudanuma().then(preview).catch(error=>{showError(error);renderUI();});
 $('start').onclick=startWalk;$('stop').onclick=stopWalk;$('save').onclick=saveCurrent;
 $('recoverSave').onclick=recoverSave;$('recoverDiscard').onclick=recoverDiscard;
 $('sound').onchange=changeSound;$('place').onchange=()=>{try{setPlace();}catch(error){showError(error);}};
@@ -846,7 +934,7 @@ setInterval(recordSample,C.RECORD_INTERVAL_MS);
 setInterval(()=>{if(running)void persist();},C.DRAFT_INTERVAL_MS);
 window.TW={
   state:()=>copy({running,sound,tsudanuma:motion.state(mono()),shibuya:cursor.state(),phoneHeading:compassHeading(),
-    gaze:earPosition().gaze??null,unsaved:revision>savedRevision,recoveryPending:!!pendingRecovery}),
+    gaze:earPosition().gaze??null,soundCity:soundCity(),tsudanumaEar:((e)=>({x:e.x,y:e.y,edge:e.edge}))(tsudaPosition()),outside:soundCity()==='tsudanuma'&&tsudaPosition().outside,unsaved:revision>savedRevision,recoveryPending:!!pendingRecovery}),
   sim:script=>!SIM?Promise.reject(new Error('?sim=1 で開いてください')):!running?Promise.reject(new Error('先に「始める」を押してください')):simulator.run(script),
   record:()=>{
     const data=session?sessionSnapshot():pendingRecovery?.session;if(!data)return null;

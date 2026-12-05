@@ -42,7 +42,8 @@ class Grid {
 
 // ---------- 街のデータ ----------
 class City {
-  constructor(S, L) {
+  constructor(S, L, opt = {}) {
+    this.safeOutside = opt.safeOutside === true; // 津田沼のページだけが指定。従来のCityは同じ計算を通る。
     const P = S.pts, H = S.shops;
     this.L = L; this.U = L.unit;
     this.np = P.n;
@@ -92,6 +93,13 @@ class City {
 
   // 聴いている場所の、音を決める材料ぜんぶ
   at(x, y, h, heading = 0, edgeHint = -1) {
+    // データの外では有限の空の材料を返す。音を消すフェードは津田沼のページ側で行う。
+    if (this.safeOutside && this.nearestPoint(x, y, edgeHint) < 0) return {
+      i: -1, x, y, h, env: 3, closed: true, svf: 0, z: this.zMin, D: 6, steps: false,
+      s: 0, edge: -1, c: 0, rho: 0, edgeClosed: true, N: 0, Nnear: 0,
+      q: {d: [], a: [], cum: []}, nShops: 0, shops: [], hz: new Float32Array(72).fill(90),
+      skyL: 0, skyR: 0, city: 0, outside: true
+    };
     const i = this.nearestPoint(x, y, edgeHint), env = this.env[i], closed = env >= 2;
     const e = edgeHint >= 0 ? edgeHint : this.edge[i], c = this.crowd(e, h);
     const f = {i, x, y, h, env, closed, svf: closed ? 0 : this.svf[i], z: this.pz[i], D: this.D[i], steps: !!this.steps[i],
