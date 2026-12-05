@@ -102,16 +102,23 @@
       const pitch=(k,c)=>{const midi=degreeMidi(k,(DEGREES[type]??6)+7*setting.octave,48);return strong?closest(chordNotes(k,c),midi):midi;};
       const focus=this.engine.focus(sp.a,gaze),nearby=focus>.5&&sp.d<24;
       const level=.17*sp.o/(1+(sp.d/10)**1.5)*(.14+.86*focus)*(nearby?1:.5)*10**(SHOP_GAIN_DB/20);
-      const s=this.ctx.createBufferSource(),g=this.ctx.createGain(),toneFilter=this.ctx.createBiquadFilter(),pan=this.ctx.createStereoPanner();
+      const s=this.ctx.createBufferSource(),g=this.ctx.createGain(),toneFilter=this.ctx.createBiquadFilter(),pan=this.engine.spatial?this.engine.spatialPanner():this.ctx.createStereoPanner();
       s.buffer=this.bank.b[tone];s.playbackRate.value=2**((pitch(key,chord)-this.bank.reference[tone])/12);g.gain.value=level;
-      toneFilter.type='lowpass';toneFilter.frequency.value=900+2900*focus;pan.pan.value=Math.sin(sp.a-gaze);
-      s.connect(g);g.connect(toneFilter);toneFilter.connect(pan);pan.connect(this.output);pan.connect(this.wet);
-      const rec={s,g,toneFilter,pan,end:at+1.6};this.sources.add(rec);
-      const event={time:at,kind:'note',source:'shop',shop:sp.j,type,midi:0,name:'',x:city.sx[sp.j],y:city.sy[sp.j],distance:sp.d,level,strong,passing};
+      toneFilter.type='lowpass';toneFilter.frequency.value=900+2900*focus;
+      let position,send;
+      if(this.engine.spatial){
+        position=this.engine.spatialPosition(sp.a-gaze,sp.d);
+        for(const axis of ['x','y','z'])pan['position'+axis.toUpperCase()].value=position[axis];
+        const color=this.engine.distanceColor(sp.d);toneFilter.frequency.value*=color.tone;
+        send=this.ctx.createGain();send.gain.value=color.wet;pan.connect(send);send.connect(this.wet);
+      }else pan.pan.value=Math.sin(sp.a-gaze);
+      s.connect(g);g.connect(toneFilter);toneFilter.connect(pan);pan.connect(this.output);if(!this.engine.spatial)pan.connect(this.wet);
+      const rec={s,g,toneFilter,pan,send,end:at+1.6};this.sources.add(rec);
+      const event={time:at,kind:'note',source:'shop',shop:sp.j,type,midi:0,name:'',x:city.sx[sp.j],y:city.sy[sp.j],distance:sp.d,level,strong,passing,...(this.engine.spatial?{position}:{})};
       const update=(k,c)=>{const midi=pitch(k,c);tune(rec,this.bank,tone,midi,at,level,1.6);event.midi=midi;event.name=name(midi);};
       s.start(at);update(key,chord);
       this.notes.add(event,update,t=>{g.gain.cancelScheduledValues(t);g.gain.setValueAtTime(0,t);s.stop(t);},Math.round(at/STEP));
-      s.onended=()=>{for(const n of [s,g,toneFilter,pan])n.disconnect();this.sources.delete(rec);};
+      s.onended=()=>{for(const n of [s,g,toneFilter,pan])n.disconnect();if(send)send.disconnect();this.sources.delete(rec);};
     }
     scheduleStep(index,shops,gaze,key,chord){
       const at=index*STEP,strong=mod(index,4)===0;
@@ -145,7 +152,7 @@
     }
     dispose(){
       if(this.disposed)return;this.disposed=true;
-      for(const rec of this.sources){try{rec.s.stop();}catch{}for(const n of [rec.s,rec.g,rec.toneFilter,rec.pan])n.disconnect();}
+      for(const rec of this.sources){try{rec.s.stop();}catch{}for(const n of [rec.s,rec.g,rec.toneFilter,rec.pan])n.disconnect();if(rec.send)rec.send.disconnect();}
       this.sources.clear();for(const n of this.nodes)n.disconnect();this.nodes=[];this.notes.clear();this.active=[];
     }
   }

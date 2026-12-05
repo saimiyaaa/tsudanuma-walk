@@ -22,11 +22,16 @@
  * opt.marks: null / real / memory / beacon / spot / mix（混ぜる）/ scale（音階）。
  * onkaiは店のShibuyaScale.Layerを自動で作る。f.notesに店と目印の直近1.5秒の音名をまとめる。
  * mixはMARK_MIXに従いmemoryとrealの2層。opt.markOnlyは種類名1つ・配列・nullで絞る。
- * 目印は道幅処理の後・圧縮の前に加え、layers.marksでも測定できる。
+ * 目印は通常は道幅処理の後、spatial:trueでは前に加え、layers.marksでも測定できる。
  * spotでは空・人・店・旋律をduckする。marks未指定なら従来の音・出来事のまま。
  */
 (function (G) {
   "use strict";
+  // 立体音だけの定数。距離減衰は既存の音量式に任せる。
+  const SPATIAL = Object.freeze({earHeight:1.6, sourceHeight:1.5, minDistance:1,
+    colorDistance:80, toneLoss:0.35, wetBoost:0.75, shopSend:0.04});
+  const REFLECTION = Object.freeze({speed:343, minDelay:0.005, maxDelay:0.15,
+    gain:0.18, cutoff:3000, angle:70*Math.PI/180, distance:2, near:20, smoothing:0.12, delaySmoothing:1.0});
   const TAU = Math.PI * 2;
   const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
   const angle = v => Math.atan2(Math.sin(v), Math.cos(v));
@@ -230,6 +235,7 @@
   class Engine {
     constructor(ctx, city, opt = {}) {
       this.ctx = ctx; this.city = city; this.random = rng(opt.seed ?? 23);
+      this.spatial = opt.spatial === true;
       this.pattern = PATTERNS[opt.pattern || 'fut'];
       if(!this.pattern)throw new Error('知らないパターン: '+opt.pattern);
       this.isScale=opt.pattern==='onkai';
@@ -269,6 +275,22 @@
         this.markLayers=this.markPattern?[new G.ShibuyaMarks.Layer(this,{pattern:this.markPattern,seed:opt.seed??23,clock:this.clock,only:opt.markOnly})]:[];
       }
       this.scaleLayer=this.isScale?new G.ShibuyaScale.Layer(this,{seed:opt.seed??23}):null;
+    }
+    // listenerは原点・前方-Zのまま、視線相対の方向を音源側へ適用する。
+    spatialPosition(rel, distance, height = SPATIAL.sourceHeight) {
+      const d=Math.max(SPATIAL.minDistance,distance);
+      return {x:Math.sin(rel)*d,y:height-SPATIAL.earHeight,z:-Math.cos(rel)*d};
+    }
+    spatialPanner() {
+      const p=this.ctx.createPanner();p.panningModel='HRTF';p.distanceModel='linear';p.rolloffFactor=0;
+      return p;
+    }
+    position(p, position, t, tau = 0.08) {
+      for(const axis of ['x','y','z'])p['position'+axis.toUpperCase()].setTargetAtTime(position[axis],t,tau);
+    }
+    distanceColor(distance) {
+      const far=clamp(distance/SPATIAL.colorDistance);
+      return {tone:1-SPATIAL.toneLoss*far,wet:1+SPATIAL.wetBoost*far};
     }
     node(n) { this.nodes.push(n); return n; }
     gain(v = 1) { const n = this.node(this.ctx.createGain()); n.gain.value = v; return n; }
@@ -312,7 +334,21 @@
       // 左右の幅は全3層に同じようにかける。0なら中央、1なら元の左右。
       this.mix = this.gain(); this.mix.channelCount = 2; this.mix.channelCountMode = "explicit";
       const split = this.node(ctx.createChannelSplitter(2)), merge = this.node(ctx.createChannelMerger(2));
-      this.mix.connect(split); this.width = [this.gain(1), this.gain(1), this.gain(0), this.gain(0)];
+      this.mix.connect(split);
+      if(this.spatial){
+        const listener=ctx.listener;
+        for(const [name,value] of Object.entries({positionX:0,positionY:0,positionZ:0,forwardX:0,forwardY:0,forwardZ:-1,upX:0,upY:1,upZ:0}))listener[name].value=value;
+        // 戻り先はmixではなくsplit。こだまを再び送らず、幅処理だけを共有する。
+        this.reflections=[-1,1].map(side=>{
+          const delay=this.node(ctx.createDelay(REFLECTION.maxDelay)),tone=this.filter('lowpass',REFLECTION.cutoff),gain=this.gain(0),pan=this.node(this.spatialPanner());
+          delay.delayTime.value=REFLECTION.minDelay;
+          const position=this.spatialPosition(side*REFLECTION.angle,REFLECTION.distance,SPATIAL.earHeight);
+          for(const axis of ['x','y','z'])pan['position'+axis.toUpperCase()].value=position[axis];
+          this.mix.connect(delay);delay.connect(tone);tone.connect(gain);gain.connect(pan);pan.connect(split);
+          return {delay,gain};
+        });
+      }
+      this.width = [this.gain(1), this.gain(1), this.gain(0), this.gain(0)];
       split.connect(this.width[0], 0); split.connect(this.width[1], 1);
       split.connect(this.width[2], 0); split.connect(this.width[3], 1);
       this.width[0].connect(merge, 0, 0); this.width[1].connect(merge, 0, 1);
@@ -324,12 +360,12 @@
       const ceiling=this.node(ctx.createWaveShaper()),curve=new Float32Array(2049);
       for(let i=0;i<curve.length;i++){const x=i/1024-1;curve[i]=0.95*Math.tanh(x/0.95);}
       ceiling.curve=curve;this.afterWidth=this.gain(1);merge.connect(this.afterWidth);this.afterWidth.connect(limit);limit.connect(ceiling);ceiling.connect(this.master);this.master.connect(out);
-      // 共通音の圧縮と旋律を分離する。hakkiriの旋律で共通音の圧縮量が変わらない。
+      // 通常は共通音の圧縮と旋律を分離する。立体では全体をmixへ集め、こだまと幅処理を共有する。
       // layersは各層の測定口。gateは実際のオンオフ、旋律もshopsの測定口に加える。
       this.layers={};this.gates={};
       for(const k of KEYS){this.layers[k]=this.gain(1);this.gates[k]=this.gain(0);this.gates[k].connect(this.mix);this.gates[k].connect(this.layers[k]);}
       this.layers.marks=this.gain(1);this.gates.marks=this.gain(0);
-      this.gates.marks.connect(this.afterWidth);this.gates.marks.connect(this.layers.marks);
+      this.gates.marks.connect(this.spatial?this.mix:this.afterWidth);this.gates.marks.connect(this.layers.marks);
       this.skyAir=this.gain();this.skyView=this.gain(1);this.skyBloom=this.gain(1);this.skyGate=this.gain(1);
       this.skyAir.connect(this.skyView);this.skyView.connect(this.skyBloom);this.skyBloom.connect(this.skyGate);this.skyGate.connect(this.gates.sky);
       this.crowdLift=this.gain(1);this.crowdLift.connect(this.gates.crowd);
@@ -390,19 +426,23 @@
       this.shopBus.connect(shopHP);shopHP.connect(shopLP);shopLP.connect(this.gates.shops);
       // 旋律専用の声は1つ。1〜4kHzの店のフィルターは通さず、低い音域の基音を残す。
       this.melodyOsc=ctx.createOscillator();this.melodyOsc.type='sine';this.melodyEnv=this.gain(0);
-      const melodyTone=this.filter('lowpass',3000);this.melodyPan=this.node(ctx.createStereoPanner());
+      const melodyTone=this.filter('lowpass',3000);this.melodyTone=melodyTone;this.melodyPan=this.node(this.spatial?this.spatialPanner():ctx.createStereoPanner());
       this.melodyOsc.connect(melodyTone);melodyTone.connect(this.melodyEnv);this.melodyEnv.connect(this.melodyPan);
       this.melodyGate=this.gain(0);this.melodyWet=this.gain(0);
       const echo=this.node(ctx.createDelay(0.5)),echoTone=this.filter('lowpass',2600),melodyFeedback=this.gain(0.25);
+      if(this.spatial)this.shopReverb=echo; // 店の距離用送りも既存の短い響きを使う。
       echo.delayTime.value=0.137;this.melodyPan.connect(this.melodyGate);this.melodyPan.connect(this.melodyWet);
       this.melodyWet.connect(echo);echo.connect(echoTone);echoTone.connect(melodyFeedback);melodyFeedback.connect(echo);echoTone.connect(this.melodyGate);
-      // 測定口には店の音として合流。出力側は同じ左右幅を通り、共通音の圧縮の後に加算する。
+      // 測定口には店の音として合流。通常の出力は共通音の圧縮後、立体ではmixへ加える。
       this.melodyGate.connect(this.layers.shops);
-      const ms=this.node(ctx.createChannelSplitter(2)),mm=this.node(ctx.createChannelMerger(2));
-      this.melodyGate.connect(ms);this.melodyWidth=[this.gain(1),this.gain(1),this.gain(0),this.gain(0)];
-      ms.connect(this.melodyWidth[0],0);ms.connect(this.melodyWidth[1],1);ms.connect(this.melodyWidth[2],0);ms.connect(this.melodyWidth[3],1);
-      this.melodyWidth[0].connect(mm,0,0);this.melodyWidth[1].connect(mm,0,1);this.melodyWidth[2].connect(mm,0,1);this.melodyWidth[3].connect(mm,0,0);
-      const melodyMaster=this.gain(0.8);mm.connect(melodyMaster);melodyMaster.connect(out);
+      if(this.spatial)this.melodyGate.connect(this.mix);
+      else {
+        const ms=this.node(ctx.createChannelSplitter(2)),mm=this.node(ctx.createChannelMerger(2));
+        this.melodyGate.connect(ms);this.melodyWidth=[this.gain(1),this.gain(1),this.gain(0),this.gain(0)];
+        ms.connect(this.melodyWidth[0],0);ms.connect(this.melodyWidth[1],1);ms.connect(this.melodyWidth[2],0);ms.connect(this.melodyWidth[3],1);
+        this.melodyWidth[0].connect(mm,0,0);this.melodyWidth[1].connect(mm,0,1);this.melodyWidth[2].connect(mm,0,1);this.melodyWidth[3].connect(mm,0,0);
+        const melodyMaster=this.gain(0.8);mm.connect(melodyMaster);melodyMaster.connect(out);
+      }
       this.sources.add(this.melodyOsc);this.melodyOsc.start();
       this.shopBuffers = {};
       for (const kind of Object.keys(SHOP_SOUNDS)) this.shopBuffers[kind] = this.makeShop(kind);
@@ -694,11 +734,16 @@
         const duration=gap-0.1,attack=0.005+R()*0.01;
         if(p.index===0){this.melodyVisitCount++;this.lastMelodyAt=at;}
         const amp=this.pattern.melody*(0.92+0.08*focus)*(0.95+0.05*sp.o),g=this.melodyEnv.gain;
-        this.melodyOsc.frequency.setValueAtTime(midiHz(midi),at);this.melodyPan.pan.setTargetAtTime(Math.sin(sp.a-gaze)*0.65,at,0.05);
+        this.melodyOsc.frequency.setValueAtTime(midiHz(midi),at);
+        let position;
+        if(this.spatial){
+          position=this.spatialPosition(sp.a-gaze,sp.d);this.position(this.melodyPan,position,at,0.05);
+          this.melodyDistance=sp.d;this.melodyTone.frequency.setTargetAtTime(3000*this.distanceColor(sp.d).tone,at,0.08);
+        }else this.melodyPan.pan.setTargetAtTime(Math.sin(sp.a-gaze)*0.65,at,0.05);
         g.setValueAtTime(0,at);g.linearRampToValueAtTime(amp,at+attack);g.exponentialRampToValueAtTime(amp*0.025,at+duration*0.9);g.linearRampToValueAtTime(0,at+duration);
         // 店は開始のきっかけと左右の位置。高さは通りのメロディから取る。
         this.emit({time:at,kind:'melody',shop:sp.j,pitch:midiHz(midi),midi,key:ending?key.label:p.key.label,amp,duration,attack,
-          phraseId:'melody-'+p.id,noteIndex:p.index,phraseLength:p.total,grid:gap%0.5?0.25:0.5,ending,motifStreet:p.motifStreet,variant:p.variant});
+          ...(this.spatial?{position,distance:sp.d}:{}),phraseId:'melody-'+p.id,noteIndex:p.index,phraseLength:p.total,grid:gap%0.5?0.25:0.5,ending,motifStreet:p.motifStreet,variant:p.variant});
         this.melodyPitch=midi;this.melodyEnd=at+duration;p.index++;p.next=at+gap;
         if(ending){this.melodyNext=Math.ceil((at+duration+2+R())*2)/2;this.melodyPhrase=null;break;}
       }
@@ -708,6 +753,16 @@
       const t=Math.max(now,this.ctx.currentTime),h=((hour%24)+24)%24;
       const f=this.city.at(listener.x,listener.y,h,listener.heading||0,listener.edge??-1);
       f.covered=f.closed||f.svf===0;
+      if(this.spatial){
+        const delay=clamp(f.D/REFLECTION.speed,REFLECTION.minDelay,REFLECTION.maxDelay);
+        const gains=[f.skyL,f.skyR].map(sky=>f.covered?0:REFLECTION.gain*(1-clamp(sky))*clamp(REFLECTION.near/f.D));
+        this.reflections.forEach((r,i)=>{
+          r.delay.delayTime.setTargetAtTime(delay,t,REFLECTION.delaySmoothing);
+          r.gain.gain.setTargetAtTime(gains[i],t,REFLECTION.smoothing);
+        });
+        // 記録値は平滑化の目標値（秒・線形ゲイン）。
+        f.echo={delayL:delay,delayR:delay,gainL:gains[0],gainR:gains[1]};
+      }
       const viewed=this.gaze.tick(t,listener,f),gaze=viewed.gaze;
       if(viewed.changed)this.emit({time:t,kind:'gaze',pitch:null,gaze,target:viewed.target});
       const key=this.harmony(t,f,listener),active=this.intro(t),on={};
@@ -728,7 +783,7 @@
       const width=0.08+0.92*clamp((f.D-2)/38);
       for(let i=0;i<4;i++){
         const value=i<2?(1+width)/2:(1-width)/2;
-        this.param(this.width[i].gain,value,t,0.25);this.param(this.melodyWidth[i].gain,value,t,0.25);
+        this.param(this.width[i].gain,value,t,0.25);if(!this.spatial)this.param(this.melodyWidth[i].gain,value,t,0.25);
       }
       let directional=0;
       const center=Math.round(gaze/TAU*72);
@@ -772,7 +827,7 @@
         this.param(r.level.gain,f.covered?0:resLevels[i]*(0.8+0.2*sky)*tuneGain,t,0.35);
       }
       this.param(this.melodyGate.gain,on.shops*duck,t,0.04);
-      this.param(this.melodyWet.gain,f.covered?0:0.06+0.14*sky,t,0.4);
+      this.param(this.melodyWet.gain,f.covered?0:this.spatial?(0.06+0.14*sky)*this.distanceColor(this.melodyDistance||0).wet:0.06+0.14*sky,t,0.4);
 
       // 36人なら2組、129人なら7組。50人を超えると奥のざわめきの床も増える。
       const density=clamp(f.Nnear/160),count=f.N<0.1?0:Math.min(8,Math.max(1,Math.ceil(f.Nnear/20)));
@@ -834,21 +889,27 @@
       const focus=this.focus(sp.a,gaze),pitch=phrase?{midi:phrase.midi,degree:0}:this.shopPitch(sp,key),tonal=!['service','learning'].includes(kind);
       if(phrase){pitch.midi=phrase.midi;pitch.degree=key.notes.indexOf((pitch.midi-key.tonic+120)%12);}
       const nearby=focus>0.5&&sp.d<24,prominent=!!phrase||nearby;
-      const gain=this.ctx.createGain(),pan=this.ctx.createStereoPanner(),tone=this.ctx.createBiquadFilter();
+      const gain=this.ctx.createGain(),pan=this.spatial?this.spatialPanner():this.ctx.createStereoPanner(),tone=this.ctx.createBiquadFilter();
       tone.type='lowpass';tone.frequency.value=900+2900*focus;
+      const position=this.spatial?this.spatialPosition(sp.a-gaze,sp.d):null;
+      if(this.spatial)tone.frequency.value*=this.distanceColor(sp.d).tone;
       // 句でも距離と視線の減衰はそのまま。同じ店の通常音から正確に4dBだけ持ち上げる。
       const amp=0.17*sp.o/(1+(sp.d/10)**1.5)*(0.14+0.86*focus)*(tonal&&!nearby?0.5:1)*(phrase?10**(phrase.boostDb/20):1);
       gain.gain.value=amp;gain.gain.setValueAtTime(amp,t);gain.gain.setValueAtTime(amp,t+1.05);
-      gain.gain.linearRampToValueAtTime(0,t+1.2);pan.pan.value=Math.sin(sp.a-gaze)*0.95;
+      gain.gain.linearRampToValueAtTime(0,t+1.2);
+      if(this.spatial){for(const axis of ['x','y','z'])pan['position'+axis.toUpperCase()].value=position[axis];}
+      else pan.pan.value=Math.sin(sp.a-gaze)*0.95;
       gain.connect(tone);tone.connect(pan);pan.connect(this.shopBus);
+      let send;
+      if(this.spatial){send=this.ctx.createGain();send.gain.value=SPATIAL.shopSend*this.distanceColor(sp.d).wet;pan.connect(send);send.connect(this.shopReverb);}
       const source=this.ctx.createBufferSource();source.buffer=buffer;
       const reference={food:1650,night:2380,shopping:1046.5,leisure:660,other:3100};
       if(tonal)source.playbackRate.value=midiHz(pitch.midi)/reference[kind];
       source.connect(gain);this.sources.add(source);source.start(t);source.stop(t+1.25);
-      source.onended=()=>{source.disconnect();gain.disconnect();tone.disconnect();pan.disconnect();this.sources.delete(source);};
+      source.onended=()=>{source.disconnect();gain.disconnect();tone.disconnect();pan.disconnect();if(send)send.disconnect();this.sources.delete(source);};
       this.usedShops.set(sp.j,t);this.previousPitch=pitch.midi;
       const event={time:t,kind:phrase?'phrase':'shop',shop:sp.j,type:kind,pitch:tonal?midiHz(pitch.midi):null,midi:tonal?pitch.midi:null,
-        degree:pitch.degree,key:key.label,distance:sp.d,open:sp.o,amp,pan:pan.pan.value,focus,prominent};
+        degree:pitch.degree,key:key.label,distance:sp.d,open:sp.o,amp,...(this.spatial?{position}:{pan:pan.pan.value}),focus,prominent};
       if(phrase)Object.assign(event,{phraseId:phrase.phraseId,noteIndex:phrase.index,phraseLength:phrase.total,boostDb:phrase.boostDb,motifStreet:phrase.motifStreet,variant:phrase.variant,trigger:phrase.trigger});
       this.emit(event);if(this.onShop)this.onShop(event);
     }

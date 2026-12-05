@@ -42,6 +42,7 @@ h1{font-size:1.65rem;line-height:1.5;margin:8px 0 18px}h2{font-size:1.2rem}p{lin
 button,select,input{font:inherit;min-width:0;max-width:100%;min-height:50px;border:1px solid #acb9b8;border-radius:10px;padding:12px;background:#fff;color:inherit}
 button{cursor:pointer;touch-action:manipulation}button:disabled{opacity:.5;cursor:default}button.primary{background:#175b59;color:white;border-color:#175b59}
 button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #b16c20;outline-offset:3px}
+.spatial-toggle{display:flex;align-items:center;gap:8px}.spatial-toggle input{min-height:0;width:22px;height:22px;padding:0}
 select{width:100%}label{display:grid;gap:8px;line-height:1.5}.row{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:14px 0}
 .panel{padding:16px;border:1px solid #cbd5cf;background:white;border-radius:14px;margin:16px 0}.quiet{color:#526563}
 #street{font-size:1.35rem;font-weight:600}#map{display:block;width:100%;aspect-ratio:1/1;background:#edf1ec;border-radius:12px}
@@ -62,6 +63,8 @@ select{width:100%}label{display:grid;gap:8px;line-height:1.5}.row{display:grid;g
 <label>音の種類<select id="sound"></select></label>
 <label>渋谷の出発点<select id="place"></select></label>
 </div>
+<label class="spatial-toggle"><input id="spatial" type="checkbox" checked>立体（イヤホン）</label>
+<p class="quiet">AirPods の『空間オーディオ』はオフにしてください</p>
 <div class="row">
 <label>音の時刻<select id="hourMode"><option value="now">いまの時刻</option><option value="fixed">時刻を決める</option></select></label>
 <label>指定する時刻<input id="hour" type="time" value="19:00" disabled></label>
@@ -532,7 +535,7 @@ function preview(){
 function updateControls(){
   const blocked=!ready||!!pendingRecovery||busy;
   $('start').disabled=blocked||running;$('stop').disabled=blocked||!running;
-  $('sound').disabled=blocked;$('place').disabled=blocked||!!session;
+  $('sound').disabled=blocked;$('spatial').disabled=blocked;$('place').disabled=blocked||!!session;
   $('save').disabled=blocked||!session;$('memo').disabled=blocked||!running;
   $('recoverSave').disabled=busy;$('recoverDiscard').disabled=busy;
   document.querySelectorAll('[data-sim]').forEach(button=>button.disabled=blocked||!running);
@@ -587,14 +590,14 @@ function newSession(){
 function materialSnapshot(){
   if(!current)return null;
   return {svf:current.svf,people:current.N,nearPeople:current.Nnear,shops:current.nShops,width:current.D,
-    environment:current.env,closed:current.closed,levels:current.levels?{...current.levels}:null};
+    environment:current.env,closed:current.closed,...(current.echo?{echo:{...current.echo}}:{}),levels:current.levels?{...current.levels}:null};
 }
 function recordSample(){
   if(!session||!running)return;
   const now=mono(),ear=earPosition(now),turns=session.turns.slice(lastSampleTurn);lastSampleTurn=session.turns.length;
   session.samples.push({time:iso(),elapsedSeconds:(Date.now()-Date.parse(session.meta.startedAt))/1000,
     tsudanuma:copy(motion.state(now)),phoneHeading:compassHeading(now),gaze:ear.gaze??null,
-    shibuya:cursor.state(),junctionTurns:turns,materials:materialSnapshot(),sound,hour:chosenHour()});
+    shibuya:cursor.state(),junctionTurns:turns,materials:materialSnapshot(),sound,spatial:$('spatial').checked,hour:chosenHour()});
   dirty();
 }
 
@@ -680,7 +683,7 @@ function createEngine(){
     tsudaFade={from:0,to:0,start:ctx.currentTime};tsudaAudible=null;
   }
   if(introAnchor===null)introAnchor=ctx.currentTime;
-  engine=new ShibuyaSoundV3.Engine(ctx,audioCity,{...extra,pattern:mode.pattern,marks:mode.marks,seed:C.SEED,
+  engine=new ShibuyaSoundV3.Engine(ctx,audioCity,{...extra,pattern:mode.pattern,marks:mode.marks,seed:C.SEED,spatial:$('spatial').checked,
     clock:mono()-openedAt-ctx.currentTime,intro:false,onIntro:event=>{$('intro').textContent=event.text;}});
   if(ctx.currentTime-introAnchor<C.INTRO_SECONDS)engine.startIntro(introAnchor);
 }
@@ -723,6 +726,9 @@ function changeSound(){
   }
   sound=next;
   if(session){session.meta.soundChanges.push({time:iso(),sound});dirty();void persist();}
+  rebuildSound();
+}
+function rebuildSound(){
   try{
     if(engine){engine.dispose();engine=null;}
     if(running){createEngine();frame();}
@@ -898,7 +904,7 @@ $('simControls').hidden=!SIM;setPlace();updateControls();
 if(soundCity()==='tsudanuma')ensureTsudanuma().then(preview).catch(error=>{showError(error);renderUI();});
 $('start').onclick=startWalk;$('stop').onclick=stopWalk;$('save').onclick=saveCurrent;
 $('recoverSave').onclick=recoverSave;$('recoverDiscard').onclick=recoverDiscard;
-$('sound').onchange=changeSound;$('place').onchange=()=>{try{setPlace();}catch(error){showError(error);}};
+$('sound').onchange=changeSound;$('spatial').onchange=rebuildSound;$('place').onchange=()=>{try{setPlace();}catch(error){showError(error);}};
 function changeHour(){
   $('hour').disabled=$('hourMode').value!=='fixed';
   if(session){session.meta.hourChanges.push({time:iso(),mode:$('hourMode').value,value:$('hour').value});dirty();void persist();}
@@ -933,7 +939,7 @@ setInterval(()=>{try{frame();}catch(error){showError(error);void stopWalk();}},C
 setInterval(recordSample,C.RECORD_INTERVAL_MS);
 setInterval(()=>{if(running)void persist();},C.DRAFT_INTERVAL_MS);
 window.TW={
-  state:()=>copy({running,sound,tsudanuma:motion.state(mono()),shibuya:cursor.state(),phoneHeading:compassHeading(),
+  state:()=>copy({running,sound,spatial:$('spatial').checked,tsudanuma:motion.state(mono()),shibuya:cursor.state(),phoneHeading:compassHeading(),
     gaze:earPosition().gaze??null,soundCity:soundCity(),tsudanumaEar:((e)=>({x:e.x,y:e.y,edge:e.edge}))(tsudaPosition()),outside:soundCity()==='tsudanuma'&&tsudaPosition().outside,unsaved:revision>savedRevision,recoveryPending:!!pendingRecovery}),
   sim:script=>!SIM?Promise.reject(new Error('?sim=1 で開いてください')):!running?Promise.reject(new Error('先に「始める」を押してください')):simulator.run(script),
   record:()=>{

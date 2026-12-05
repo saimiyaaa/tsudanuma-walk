@@ -43,6 +43,9 @@
  */
 (function(G){
   'use strict';
+  // 音源の地面からの高さ（m）。耳はEngine側で1.6m引く。
+  const MARK_HEIGHTS=Object.freeze({screens:20,expressway:10,train:6,signal:3,birds:3,gate:1.5,truck:1.5,skate:0,water:-3});
+  const SPATIAL_DISTANCE=Object.freeze({range:100,toneLoss:0.25,sendBoost:0.12});
   const TAU=2*Math.PI,clamp=(x,a=0,b=1)=>Math.max(a,Math.min(b,x));
   const mod=(x,n)=>(x%n+n)%n,hz=n=>440*2**((n-69)/12);
   const rng=seed=>()=>{seed=seed+0x6D2B79F5|0;let n=Math.imul(seed^seed>>>15,1|seed);n=n+Math.imul(n^n>>>7,61|n)^n;return ((n^n>>>14)>>>0)/4294967296;};
@@ -259,12 +262,12 @@
     gain(v){const n=this.node(this.ctx.createGain());n.gain.value=v;return n;}
     filter(type,f,Q=.7){const n=this.node(this.ctx.createBiquadFilter());n.type=type;n.frequency.value=f;n.Q.value=Q;return n;}
     slot(){
-      const input=this.gain(1),level=this.gain(0),tone=this.filter('lowpass',9000),pan=this.node(this.ctx.createStereoPanner()),send=this.gain(0),dry=this.gain(1);
+      const input=this.gain(1),level=this.gain(0),tone=this.filter('lowpass',9000),pan=this.node(this.engine.spatial?this.engine.spatialPanner():this.ctx.createStereoPanner()),send=this.gain(0),dry=this.gain(1);
       const direct=this.gain(1);input.connect(direct);direct.connect(level);level.connect(tone);tone.connect(pan);pan.connect(dry);dry.connect(this.output);pan.connect(send);send.connect(this.reverb);
       const resonances=Array.from({length:4},()=>{const filter=this.filter('bandpass',200,12),gain=this.gain(0);input.connect(filter);filter.connect(gain);gain.connect(level);return {filter,gain};});
       return {input,direct,level,tone,pan,send,dry,resonances,id:null,sources:new Set(),loops:new Map(),until:0,releasing:false,next:0};
     }
-    event(t,c,what){this.engine.emit({time:t,kind:'mark',mark:c.kind,id:c.id,name:c.name,what,distance:c.distance,angle:c.angle,level:c.level,pattern:this.pattern});}
+    event(t,c,what){this.engine.emit({time:t,kind:'mark',mark:c.kind,id:c.id,name:c.name,what,distance:c.distance,angle:c.angle,level:c.level,pattern:this.pattern,...(this.engine.spatial?{position:this.engine.spatialPosition(c.angle,c.distance,MARK_HEIGHTS[c.kind])}:{})});}
     play(v,name,t,rate=1,loop=false,offset=0,amp=1){
       const buffer=this.bank.b[name],s=this.ctx.createBufferSource(),g=this.ctx.createGain();
       s.buffer=buffer;s.loop=loop;s.playbackRate.value=rate;g.gain.value=amp;
@@ -388,8 +391,16 @@
     configure(v,c,t,key,chord){
       v.c=c;v.currentLevel=c.level;
       const p=(a,value)=>{const previous=this.values.get(a);if(previous!==undefined&&Math.abs(value-previous)<.00001+Math.abs(previous)*.002)return;this.values.set(a,value);a.setTargetAtTime(value,t,.08);};
-      p(v.level.gain,c.level);p(v.pan.pan,c.overhead?Math.sin(c.angle)*.25:Math.sin(c.angle));p(v.tone.frequency,c.cutoff);
-      p(v.send.gain,this.pattern==='memory'?.85:this.pattern==='beacon'?.12+.7*clamp(c.distance/c.radius):this.pattern==='spot'?0:c.kind==='skate'?.25:.07);
+      p(v.level.gain,c.level);
+      const send=this.pattern==='memory'?.85:this.pattern==='beacon'?.12+.7*clamp(c.distance/c.radius):this.pattern==='spot'?0:c.kind==='skate'?.25:.07;
+      if(this.engine.spatial){
+        c.position=this.engine.spatialPosition(c.angle,c.distance,MARK_HEIGHTS[c.kind]);
+        this.engine.position(v.pan,c.position,t);
+        const far=clamp(c.distance/SPATIAL_DISTANCE.range);
+        p(v.tone.frequency,c.cutoff*(1-SPATIAL_DISTANCE.toneLoss*far));p(v.send.gain,send+SPATIAL_DISTANCE.sendBoost*far);
+      }else{
+        p(v.pan.pan,c.overhead?Math.sin(c.angle)*.25:Math.sin(c.angle));p(v.tone.frequency,c.cutoff);p(v.send.gain,send);
+      }
       p(v.dry.gain,this.pattern==='memory'?.8:1);
       p(v.direct.gain,this.pattern==='memory'&&['train','skate'].includes(c.kind)?.5:1);
       v.resonances.forEach((r,i)=>{
@@ -558,7 +569,7 @@
           this.continuous(v,t,key);
           if(t+1e-7>=v.next)this.phrase(v,t,key,chordMidis);
         }
-        active.push({id:c.id,kind:c.kind,name:c.name,distance:c.distance,level:c.level});
+        active.push({id:c.id,kind:c.kind,name:c.name,distance:c.distance,level:c.level,...(this.engine.spatial?{position:c.position}:{})});
       }
       // フェード中も「実際に動いている声」の上限に含める。
       for(const v of this.slots)if(v.id&&v.releasing&&t<v.until)active.push({id:v.id,kind:v.c.kind,name:v.c.name,distance:v.c.distance,level:(v.currentLevel||0)*clamp((v.until-t)/(this.pattern==='spot'?3:.15))});
@@ -572,5 +583,5 @@
       if(this.pattern==='scale')this.notes.clear();
     }
   }
-  G.ShibuyaMarks={MARKS,MARK_PATTERNS,MARK_MIX,SCALE_GAIN_DB,SCALE_TRUCK,SPOTS,Layer};
+  G.ShibuyaMarks={MARK_HEIGHTS,MARKS,MARK_PATTERNS,MARK_MIX,SCALE_GAIN_DB,SCALE_TRUCK,SPOTS,Layer};
 })(typeof window!=='undefined'?window:globalThis);
